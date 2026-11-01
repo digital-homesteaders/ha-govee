@@ -165,7 +165,11 @@ class GoveeConnectConfigFlow(ConfigFlow, domain=DOMAIN):
         if error:
             return error
         if self.source == "reauth":
-            return self.async_update_reload_and_abort(self._get_reauth_entry(), data_updates=self._entry_data())
+            # The entry's update listener reloads it (async_update_reload_and_abort would reload it twice,
+            # and HA 2026.12 refuses it for an entry with an update listener).
+            entry = self._get_reauth_entry()
+            self.hass.config_entries.async_update_entry(entry, data={**entry.data, **self._entry_data()})
+            return self.async_abort(reason="reauth_successful")
         return await self.async_step_api_key()
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:

@@ -80,6 +80,15 @@ _LOGGER = logging.getLogger(__name__)
 
 type GoveeConfigEntry = ConfigEntry[GoveeCoordinator]
 
+# Colour and colour temperature are one setting on the light: a command for one replaces the other.
+_PARTNER = {"color": "colorTemInKelvin", "colorTemInKelvin": "color"}
+
+
+def _overlap(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Whether two commands' expected values touch the same setting."""
+    keys = set(b) | {_PARTNER[k] for k in b if k in _PARTNER}
+    return bool(set(a) & keys)
+
 
 @dataclass
 class GoveeDevice:
@@ -145,6 +154,8 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
         self._scenes_tried: dict[str, float] = {}
         self._health_from: float | None = None
         self._unsub: list[Callable[[], None]] = []
+        self._lib_failed: dict[str, float] = {}
+        self._closing = False
         self._now: Callable[[], float] = time.time
 
     # ================================================================ persisted data
@@ -200,6 +211,12 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
         self.iot.start()
 
     async def _start_lan(self) -> None:
+        if self.hass.config_entries.async_entries("govee_light_local"):
+            _LOGGER.warning(
+                "Govee: Home Assistant's Govee lights local integration also listens on UDP port 4002; on Linux "
+                "each direct reply reaches only one of them, so some lights may not be found or confirmed on the LAN. "
+                "Use one of the two for LAN control"
+            )
         self.lan = LanClient(self._lan_found, self._lan_status)
         try:
             await self.lan.start()
@@ -216,7 +233,12 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
             self.lan.scan()
 
     async def async_shutdown(self) -> None:
-        await super().async_shutdown()
+        # The transports first: a report arriving while they stop must not set new timers.
+        self._closing = True
+        if self.lan:
+            self.lan.stop()
+        if self.iot:
+            await self.iot.stop()
         for unsub in self._unsub:
             unsub()
         self._unsub.clear()
@@ -226,13 +248,13 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
         for dev in self.devices.values():
             if dev.flash_task:
                 dev.flash_task.cancel()
-        if self.iot:
-            await self.iot.stop()
-        if self.lan:
-            self.lan.stop()
+        await super().async_shutdown()
         await self._store.async_save(self._data)
 
     def _spawn(self, coro: Coroutine[Any, Any, Any], name: str) -> None:
+        if self._closing:
+            coro.close()
+            return
         self.config_entry.async_create_background_task(self.hass, coro, f"{DOMAIN} {name}")
 
     def _later(self, name: str, delay: float, func: Callable[[], Any]) -> None:
@@ -240,6 +262,8 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
         old = self._timers.pop(name, None)
         if old:
             old.cancel()
+        if self._closing:
+            return
 
         def fire() -> None:
             self._timers.pop(name, None)
@@ -269,7 +293,8 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
         seen = set()
         for d in found:
             a = api.get(d["id"])
-            kind = TYPE_KIND.get(a.get("type", "")) if a else mapping.guess_kind(d["sku"])
+            # Without the API's answer, the kind it gave before beats a guess from the model number.
+            kind = TYPE_KIND.get(a.get("type", "")) if a else (saved.get(d["id"]) or {}).get("kind") or mapping.guess_kind(d["sku"])
             if not kind:
                 unsupported.append(f"{d['name']} ({d['sku']})")
                 continue
@@ -300,6 +325,7 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
             await self.async_discover()
         except GoveeTokenExpired:
             self._token_expired()
+            return
         except GoveeError as err:
             _LOGGER.warning("Govee: rediscovery failed: %s", err)
             return
@@ -336,7 +362,7 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
         for kind in kinds:
             try:
                 parsed = mapping.parse_scene_options(await self.platform.scenes(dev.sku, dev.id, kind), kind)
-            except GoveeError as err:
+            except (GoveeError, ValueError, TypeError, AttributeError, KeyError) as err:
                 parsed = None
                 _LOGGER.warning("Govee: %s: reading its %s failed (%s)", dev.name, "DIY scenes" if kind == "diy" else "scenes", err)
             if parsed is None:
@@ -350,19 +376,24 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
         self._save()
 
     def _ensure_library(self, sku: str) -> None:
-        """Fetch Govee's scene library for a model, once (it needs no sign-in)."""
+        """Fetch Govee's scene library for a model, once (it needs no sign-in); a failed fetch waits
+        SCENES_RETRY_S before the next try."""
         if not sku or sku in self._libs or self._now() - self._lib_fetching.get(sku, 0) < 60:
+            return
+        if self._now() - self._lib_failed.get(sku, -SCENES_RETRY_S) < SCENES_RETRY_S:
             return
         self._lib_fetching[sku] = self._now()
 
         async def fetch() -> None:
             try:
                 lib = scenes.scene_library(await self.account.scene_library(sku))
-            except GoveeError as err:
+            except (GoveeError, ValueError, TypeError, AttributeError, KeyError) as err:
+                self._lib_failed[sku] = self._now()
                 _LOGGER.warning("Govee: couldn't fetch the scene library for %s (%s); its scenes use the cloud", sku, err)
                 return
             finally:
                 self._lib_fetching.pop(sku, None)
+            self._lib_failed.pop(sku, None)
             self._libs[sku] = lib
             _LOGGER.info("Govee: scene library for %s: %d scenes can run over the LAN", sku, len(lib["p"]))
 
@@ -378,7 +409,7 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
 
     async def _status_query_all(self, _now: Any = None) -> None:
         if self.iot and self.iot.connected:
-            for dev in self.devices.values():
+            for dev in list(self.devices.values()):
                 if dev.topic:
                     await self.iot.query_status(dev.topic)
 
@@ -397,7 +428,7 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
     def _lan_status(self, ip: str, data: dict[str, Any]) -> None:
         dev_id = self._lan_ips.get(ip)
         if not dev_id:
-            self._lan_ips = {v["ip"]: k for k, v in self._saved("lan").items() if k in self.devices}
+            self._rebuild_lan_ips()
             dev_id = self._lan_ips.get(ip)
         dev = self.devices.get(dev_id or "")
         if dev is None:
@@ -420,9 +451,10 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
             if s.get("mode") is not None and dev.kind == KIND_LIGHT:
                 before, dev.last_mode = dev.last_mode, str(s["mode"])
                 s.update(self._scene_from_mode(dev, s["mode"], before))
+            power_changed = "onOff" in s and s["onOff"] != dev.state.get("onOff")
             dev.merge(s)
-            # Fans report only power live: read speed and mode once power changes.
-            if dev.kind == KIND_FAN and "onOff" in s and self.platform:
+            # Fans report only power live: read speed and mode (from the API alone) once power changes.
+            if dev.kind == KIND_FAN and power_changed and self.platform:
                 self._later(f"fan {dev.id}", FAN_REFRESH_S, lambda: self._spawn(self.async_refresh_device(dev), "fan read"))
         self.async_update_listeners()
 
@@ -501,6 +533,11 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
         except ValueError as err:
             raise HomeAssistantError(f"{dev.name}: {err}") from err
         live, ip = self.route(dev)
+        was_on = dev.state.get("onOff") == 1
+        before = {k: dev.state.get(k) for k in plan.optimistic}
+        # Shown at once; put back if a send fails.
+        dev.merge(plan.optimistic)
+        self.async_update_listeners()
         error: str | None = None
         for item in plan.send:
             api = item.get("api") or {}
@@ -511,7 +548,7 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
             frames = scenes.lan_scene_frames(dev.sku, lib) if lib else None
             if frames and ip and self.lan:
                 # A scene over the LAN: turn the light on first if it's off.
-                if dev.state.get("onOff") != 1:
+                if not was_on:
                     self._publish_lan(dev, ip, "turn", {"val": 1}, mapping.power(1)["api"], {"onOff": 1})
                 self.lan.command(ip, "ptReal", {"command": frames})
                 _LOGGER.debug("Govee: %s: scene over the LAN (code %s)", dev.name, lib[0] if lib else "?")
@@ -523,8 +560,17 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
                 if item["via"] == "iot":
                     why = "ignores live commands" if self.platform and self.api_only(dev) else "no live connection"
                     _LOGGER.debug("Govee: %s: %s, sending %s over the API", dev.name, why, item["cmd"])
+                    # The newest value for these keys: an older LAN/MQTT command still waiting must not overwrite it.
+                    expect = mapping.expect_for(item["cmd"], item["data"])
+                    self._note_intent(dev, expect)
+                    dev.pending = [e for e in dev.pending if not _overlap(e["expect"], expect)]
                 error = error or await self._send_api(dev, api)
-        dev.merge(plan.optimistic)
+        if error:
+            for k, v in before.items():
+                if dev.state.get(k) == plan.optimistic[k]:
+                    dev.state[k] = v
+        elif dev.kind == KIND_FAN and self.platform and "onOff" in plan.optimistic and before.get("onOff") != plan.optimistic["onOff"]:
+            self._later(f"fan {dev.id}", FAN_REFRESH_S, lambda: self._spawn(self.async_refresh_device(dev), "fan read"))
         if "scene" in plan.optimistic and dev.topic:
             dev.mode_intent = {"kind": "scene" if plan.optimistic["scene"] else "plain", "at": self._now()}
             self._later(f"mode {dev.id}", MODE_QUERY_S, lambda: self._spawn(self._query(dev), "mode query"))
@@ -564,13 +610,17 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
 
     async def _publish_iot(self, dev: GoveeDevice, cmd: str, data: dict[str, Any], api: dict[str, Any], expect: dict[str, Any]) -> None:
         assert self.iot and dev.topic
-        if not await self.iot.command(dev.topic, cmd, data):
-            if api:
-                self._iot_unconfirmed(dev, [api])
-            return
         self._note_intent(dev, expect)
+        if not await self.iot.command(dev.topic, cmd, data):
+            # It never went out (the connection is down): not the device's fault, so not a miss.
+            if api and self.platform:
+                _LOGGER.debug("Govee: %s: MQTT publish failed, sending %s over the API", dev.name, cmd)
+                self._send_api_later(dev, api)
+            elif api:
+                _LOGGER.warning("Govee: %s: %s couldn't be sent: the live connection is down and there's no API key", dev.name, cmd)
+            return
         # A newer command for the same value replaces the older one (a slider being dragged).
-        dev.pending = [e for e in dev.pending if not (set(e["expect"]) & set(expect))]
+        dev.pending = [e for e in dev.pending if not _overlap(e["expect"], expect)]
         dev.pending.append({"api": api, "cmd": cmd, "data": data, "expect": expect, "at": self._now(), "via": "iot"})
         self._later("confirm_query", CONFIRM_QUERY_S, self._confirm_query)
         self._later("check_pending", CONFIRM_TIMEOUT_S, self._check_pending)
@@ -615,7 +665,7 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
             self._lan_unconfirmed(dev, [{"cmd": cmd, "data": data, "api": api}])
             return
         self._lan_ips[ip] = dev.id
-        dev.pending = [e for e in dev.pending if not (set(e["expect"]) & set(expect))]
+        dev.pending = [e for e in dev.pending if not _overlap(e["expect"], expect)]
         dev.pending.append({"api": api, "cmd": cmd, "data": data, "expect": expect, "at": self._now(), "ip": ip, "via": "lan"})
         self._later("lan_confirm", LAN_CONFIRM_S, self._lan_confirm)
         self._later("check_pending", LAN_TIMEOUT_S, self._check_pending)
@@ -634,10 +684,25 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
             if self.lan:
                 self.lan.query(ip)
 
+    def _rebuild_lan_ips(self) -> None:
+        """Address -> device from the scans: only addresses seen lately, the latest claim to each winning."""
+        t = self._now()
+        fresh = sorted(
+            ((v.get("at") or 0, v["ip"], k) for k, v in self._saved("lan").items() if k in self.devices and v.get("ip") and t - float(v.get("at") or 0) <= LAN_TRUST_S),
+        )
+        self._lan_ips = {ip: k for _, ip, k in fresh}
+
     def _lan_found(self, dev_id: str, ip: str, sku: str | None) -> None:
         lan = self._saved("lan")
         old = lan.get(dev_id)
         lan[dev_id] = {"ip": ip, "at": self._now()}
+        # The address is this device's now: drop its old one, and any other device's claim to this one.
+        for other, entry in list(lan.items()):
+            if other != dev_id and entry.get("ip") == ip:
+                lan.pop(other)
+        self._lan_ips = {a: d for a, d in self._lan_ips.items() if d != dev_id and a != ip}
+        if dev_id in self.devices:
+            self._lan_ips[ip] = dev_id
         self._save()
         dev = self.devices.get(dev_id)
         if dev is None:
@@ -671,11 +736,18 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
     # ---------------------------------------------------------------- confirmation
 
     def _note_intent(self, dev: GoveeDevice, expect: dict[str, Any]) -> None:
+        for k in expect:
+            # A colour replaces a colour temperature and the other way round.
+            dev.intent.pop(_PARTNER.get(k, ""), None)
         dev.intent.update(expect)
 
     def _superseded(self, dev: GoveeDevice, e: dict[str, Any]) -> bool:
-        """True when a newer command has set a different value for any of this entry's keys."""
-        newer = any(k in dev.intent and not mapping.report_matches({k: v}, {k: dev.intent[k]}) for k, v in e["expect"].items())
+        """True when a newer command has set a different value for any of this entry's keys (a colour
+        temperature sent after a colour counts as a different value for it)."""
+        newer = any(
+            (k in dev.intent and not mapping.report_matches({k: v}, {k: dev.intent[k]})) or (k not in dev.intent and _PARTNER.get(k) in dev.intent)
+            for k, v in e["expect"].items()
+        )
         if newer:
             _LOGGER.debug("Govee: dropping a superseded %s for %s", e.get("cmd") or (e.get("api") or {}).get("instance"), dev.short_id)
         return newer
@@ -885,17 +957,14 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
         await asyncio.gather(*(self.async_refresh_device(d, notify=False) for d in quiet))
 
     async def async_refresh_device(self, dev: GoveeDevice, notify: bool = True) -> None:
-        """Ask over MQTT and, with an API key, read it from the API too."""
-        if notify:
-            await self._query(dev)
+        """Read a device's state from the API (never over MQTT: a fan's answer would ask again)."""
         if not self.platform or self.platform.paused:
             return
         try:
-            caps = await self.platform.state(dev.sku, dev.id)
-        except GoveeError as err:
+            s = mapping.normalize_api(await self.platform.state(dev.sku, dev.id))
+        except (GoveeError, ValueError, TypeError, AttributeError) as err:
             _LOGGER.debug("Govee: %s: state read failed (%s)", dev.name, err)
             return
-        s = mapping.normalize_api(caps)
         online = self.health_of(dev, s.pop("online", None))
         if online is not None:
             dev.online = online

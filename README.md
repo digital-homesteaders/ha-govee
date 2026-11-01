@@ -122,8 +122,10 @@ The two can run on the same Govee account at the same time. Each uses its own cl
 - `coordinator.py`: routing, confirmation, fall-back, health, mode learning, scene lists and polling.
   The API polls only fans and devices with no live report in 10 minutes.
 
-The LAN socket shares port 4002 (`SO_REUSEADDR`/`SO_REUSEPORT`) with other Govee integrations such as
-`govee_light_local`.
+The LAN socket can start beside another Govee LAN program on port 4002 (`SO_REUSEADDR`/`SO_REUSEPORT`),
+but sharing is only partial: on Linux each direct reply reaches just one of them, so some lights may not be
+found or confirmed. Use either this integration or Home Assistant's `govee_light_local` for LAN control,
+not both (the log warns when both are set up).
 
 ## Development
 
@@ -137,7 +139,7 @@ python3.14 -m venv .venv && .venv/bin/pip install -r requirements_test.txt ruff 
 ## What needs testing
 
 Proven before the first install: the mapping, frames and flows in the test suite, which are ported
-from the Hubitat app's tests (72 tests), and a LAN scan from a Mac on the maintainer's network on
+from the Hubitat app's tests (86 tests, including one for each finding of the 2026-11-01 review), and a LAN scan from a Mac on the maintainer's network on
 2026-11-01, which found five lights that all answered `devStatus`.
 
 Not yet tried on a real Home Assistant:

@@ -57,12 +57,15 @@ def client_id_for(email: str, prefix: str = "ha-govee") -> str:
 
 
 def guess_kind(sku: str | None) -> str | None:
-    """Light or fan from the SKU, when there's no API key: fans are H710x/H711x, other H7xxx are
-    appliances, H5xxx sensors."""
+    """Light or fan from the SKU, when there's no API key: fans are H710x/H711x; H70xx are outdoor,
+    curtain and string lights; other H7xxx are appliances (purifiers, heaters, humidifiers, kettles);
+    H5xxx are sensors."""
     if not sku:
         return None
     if re.fullmatch(r"(?i)H71[0-1]\w*", sku):
         return KIND_FAN
+    if re.fullmatch(r"(?i)H70\w*", sku):
+        return KIND_LIGHT
     if re.fullmatch(r"(?i)H[57]\w*", sku):
         return None
     return KIND_LIGHT

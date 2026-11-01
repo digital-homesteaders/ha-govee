@@ -1,9 +1,12 @@
 """The Govee LAN API (no HA imports): a multicast scan finds lights with LAN Control on, their
 replies arrive on port 4002, and commands go to the light on port 4003.
 
-The receive socket joins the multicast group (replies are multicast on some firmware) and shares
-port 4002 (SO_REUSEADDR/SO_REUSEPORT) with other Govee integrations, such as Home Assistant's
-own govee_light_local. Port of hubitat-govee's LAN code; protocol from wez/govee2mqtt and
+The receive socket joins the multicast group (replies are multicast on some firmware) and binds
+port 4002 with SO_REUSEADDR/SO_REUSEPORT, so it can start beside another Govee LAN program (such as
+Home Assistant's own govee_light_local). Sharing is only partial: multicast replies reach every
+socket, but on Linux each unicast reply goes to just one of them, so with two programs on 4002 some
+lights' scan and devStatus replies never arrive here. The coordinator warns when govee_light_local
+is set up. Port of hubitat-govee's LAN code; protocol from wez/govee2mqtt and
 lasswellt/govee-homeassistant (MIT; see NOTICE).
 """
 

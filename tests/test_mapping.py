@@ -223,6 +223,9 @@ def test_colour_round_trips(rgb: tuple[int, int, int]) -> None:
 def test_kind_from_sku() -> None:
     assert mapping.guess_kind("H6052") == "light" and mapping.guess_kind("H7111") == "fan" and mapping.guess_kind("H7101") == "fan"
     assert mapping.guess_kind("H7131") is None and mapping.guess_kind("H5179") is None and mapping.guess_kind("H605B") == "light"
+    # Outdoor, curtain and Christmas lights are H70xx (review finding 4).
+    assert mapping.guess_kind("H7021") == "light" and mapping.guess_kind("H70C1") == "light" and mapping.guess_kind("H70B1") == "light"
+    assert mapping.guess_kind("H7121") is None and mapping.guess_kind("H7170") is None
 
 
 def test_confirmation_matching() -> None:

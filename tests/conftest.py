@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 from collections.abc import Callable, Generator
@@ -14,7 +15,12 @@ from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.govee_connect import mapping
-from custom_components.govee_connect.api import GoveeKeyRejected, GoveeNeedsCode, GoveeTokenExpired
+from custom_components.govee_connect.api import (
+    GoveeApiError,
+    GoveeKeyRejected,
+    GoveeNeedsCode,
+    GoveeTokenExpired,
+)
 from custom_components.govee_connect.const import DOMAIN
 from custom_components.govee_connect.coordinator import GoveeCoordinator
 
@@ -53,6 +59,7 @@ class FakeAccount:
         self.expired = False
         self.fail: dict[str, BaseException] = {}
         self.library_calls: list[str] = []
+        self.library_fails = False
         FakeAccount.instances.append(self)
 
     def _maybe(self, name: str) -> None:
@@ -81,6 +88,8 @@ class FakeAccount:
 
     async def scene_library(self, sku: str) -> list[dict[str, Any]]:
         self.library_calls.append(sku)
+        if self.library_fails:
+            raise GoveeApiError("no library", 500)
         return LIBRARY_H6072
 
 
@@ -94,6 +103,7 @@ class FakePlatform:
         self.states: dict[str, list[dict[str, Any]]] = {}
         self.controls: list[tuple[str, dict[str, Any]]] = []
         self.reads: list[str] = []
+        self.scene_reads: list[str] = []
         self.fail: dict[str, BaseException] = {}
         self.key_rejected = False
         self.paused = False
@@ -132,6 +142,7 @@ class FakePlatform:
         self.controls.append((device, capability))
 
     async def scenes(self, sku: str, device: str, kind: str) -> dict[str, Any]:
+        self.scene_reads.append(device)
         return copy.deepcopy(self.scene_lists[kind])
 
 
@@ -147,6 +158,8 @@ class FakeIot:
         self.last_error = None
         self.commands: list[tuple[str, str, dict[str, Any]]] = []
         self.queries: list[str] = []
+        self.publish_fails = False
+        self.on_query: Callable[[], None] | None = None
         FakeIot.instances.append(self)
 
     def start(self) -> None:
@@ -156,13 +169,16 @@ class FakeIot:
         self.connected = False
 
     async def command(self, topic: str, cmd: str, data: dict[str, Any]) -> bool:
-        if not self.connected:
+        if not self.connected or self.publish_fails:
             return False
         self.commands.append((topic, cmd, copy.deepcopy(data)))
         return True
 
     async def query_status(self, topic: str) -> bool:
         self.queries.append(topic)
+        if self.on_query:
+            self.on_query()
+        await asyncio.sleep(0)
         return self.connected
 
     def report(self, device: str, state: dict[str, Any]) -> None:
