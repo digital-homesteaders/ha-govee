@@ -1,0 +1,6 @@
+{
+  "entity": {
+    "sensor": {"transport": {"default": "mdi:transit-connection-variant"}, "api_requests_left": {"default": "mdi:counter"}}
+  },
+  "services": {"next_scene": {"service": "mdi:skip-next"}, "previous_scene": {"service": "mdi:skip-previous"}, "set_scene": {"service": "mdi:palette"}}
+}

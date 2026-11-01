@@ -1,0 +1,16 @@
+[project]
+name = "ha-govee"
+version = "0.1.0"
+description = "Home Assistant custom integration for Govee lights and fans with live updates, LAN control and local scenes"
+license = "MIT"
+requires-python = ">=3.13"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py313"

@@ -1,0 +1,87 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Sign in to Govee",
+        "description": "Use your Govee Home app email and password. Home Assistant keeps a sign-in token and the account's device certificate, never your password.",
+        "data": {"email": "Email", "password": "Password"}
+      },
+      "code": {
+        "title": "Verification code",
+        "description": "Govee emailed a verification code to {email}. Enter it within about 15 minutes.",
+        "data": {"code": "Code"}
+      },
+      "api_key": {
+        "title": "Govee API key (recommended)",
+        "description": "Needed for fan speed, mode and oscillation, for scenes, for devices that don't report over Govee's live connection, and as a fallback when a live command isn't confirmed. Request one in the Govee Home app: Profile > Settings > Apply for API Key. You can add it later in the options.",
+        "data": {"api_key": "API key"}
+      },
+      "reauth_confirm": {
+        "title": "Sign in to Govee again",
+        "description": "Govee's sign-in for {email} has expired. Your devices keep working; sign in again to pick up new ones.",
+        "data": {"password": "Password"}
+      }
+    },
+    "error": {
+      "invalid_auth": "Govee didn't accept that email and password.",
+      "invalid_code": "Govee didn't accept that code. Check it, or start over for a new one.",
+      "code_not_sent": "Govee couldn't send a verification code. Try again later.",
+      "invalid_api_key": "Govee rejected this API key. Check it was copied whole; requesting a new key cancels the old one.",
+      "cannot_connect": "Couldn't reach Govee.",
+      "unknown": "Unexpected error."
+    },
+    "abort": {
+      "already_configured": "This Govee account is already set up.",
+      "reauth_successful": "Signed in again.",
+      "password_expired": "The sign-in took too long. Start again."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Govee Connect options",
+        "data": {
+          "api_key": "Govee API key",
+          "lan": "Control lights directly over your home network when they allow it",
+          "poll_minutes": "Check devices that haven't sent a live update recently (using the API) every"
+        },
+        "data_description": {
+          "lan": "Turn on LAN Control in the Govee Home app: device > settings."
+        }
+      }
+    },
+    "error": {
+      "invalid_api_key": "Govee rejected this API key. Check it was copied whole; requesting a new key cancels the old one.",
+      "cannot_connect": "Couldn't reach Govee."
+    }
+  },
+  "selector": {
+    "poll_minutes": {
+      "options": {"2": "2 minutes", "5": "5 minutes", "10": "10 minutes", "15": "15 minutes", "30": "30 minutes"}
+    }
+  },
+  "entity": {
+    "binary_sensor": {"live_connection": {"name": "Live connection"}},
+    "sensor": {
+      "transport": {"name": "Transport", "state": {"local": "Local (LAN)", "cloud-live": "Cloud (live)", "cloud-api": "Cloud (API)"}},
+      "api_requests_left": {"name": "API requests left today"}
+    }
+  },
+  "services": {
+    "next_scene": {
+      "name": "Next scene",
+      "description": "Runs the light's next scene, wrapping around.",
+      "fields": {"scenes": {"name": "Scenes", "description": "Cycle through only these (names, or part of a name). Leave out for every scene."}}
+    },
+    "previous_scene": {
+      "name": "Previous scene",
+      "description": "Runs the light's previous scene, wrapping around.",
+      "fields": {"scenes": {"name": "Scenes", "description": "Cycle through only these (names, or part of a name). Leave out for every scene."}}
+    },
+    "set_scene": {
+      "name": "Set scene",
+      "description": "Runs a scene by name; part of the name is enough.",
+      "fields": {"name": {"name": "Name", "description": "The scene's name, or part of it."}}
+    }
+  }
+}

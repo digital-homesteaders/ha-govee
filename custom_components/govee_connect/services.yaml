@@ -1,0 +1,30 @@
+next_scene:
+  target:
+    entity:
+      integration: govee_connect
+      domain: light
+  fields:
+    scenes:
+      selector:
+        text:
+          multiple: true
+previous_scene:
+  target:
+    entity:
+      integration: govee_connect
+      domain: light
+  fields:
+    scenes:
+      selector:
+        text:
+          multiple: true
+set_scene:
+  target:
+    entity:
+      integration: govee_connect
+      domain: light
+  fields:
+    name:
+      required: true
+      selector:
+        text:
