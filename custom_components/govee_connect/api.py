@@ -160,8 +160,9 @@ class AccountClient:
         }
 
     async def devices(self, token: str) -> list[dict[str, Any]]:
-        """The account's devices: [{id, sku, name, topic}]. An expired token comes back as HTTP 200
-        with no list (GoveeTokenExpired)."""
+        """The account's devices: [{id, sku, name, topic, online}]. `online` is Govee's own flag from
+        the list (True/False, or None when absent). An expired token comes back as HTTP 200 with no
+        list (GoveeTokenExpired)."""
         http, js = await self._request("POST", "/device/rest/devices/v1/list", {}, token=token)
         devices = js.get("devices") if isinstance(js, dict) else None
         if http == 401 or (isinstance(js, dict) and js.get("status") == 401) or (http == 200 and not isinstance(devices, list)):
@@ -174,7 +175,10 @@ class AccountClient:
                 continue
             ext = _jsonish(dv.get("deviceExt"))
             ds = _jsonish(ext.get("deviceSettings"))
-            out.append({"id": dv["device"], "sku": dv.get("sku"), "name": dv.get("deviceName") or dv.get("sku"), "topic": ds.get("topic")})
+            # Govee's own online flag from the account list: a free, fleet-wide health hint.
+            online = _jsonish(ext.get("lastDeviceData")).get("online")
+            out.append({"id": dv["device"], "sku": dv.get("sku"), "name": dv.get("deviceName") or dv.get("sku"),
+                        "topic": ds.get("topic"), "online": online if isinstance(online, bool) else None})
         return out
 
     async def scene_library(self, sku: str) -> list[dict[str, Any]]:

@@ -49,9 +49,18 @@ async def test_expired_token_is_200_without_a_list(hass: HomeAssistant, aioclien
     aioclient_mock.clear_requests()
     aioclient_mock.post(
         api.APP2 + "/device/rest/devices/v1/list",
-        json={"devices": [{"device": "AA", "sku": "H6022", "deviceName": "Lamp", "deviceExt": {"deviceSettings": '{"topic": "GD/aa"}'}}]},
+        json={
+            "devices": [
+                {
+                    "device": "AA",
+                    "sku": "H6022",
+                    "deviceName": "Lamp",
+                    "deviceExt": {"deviceSettings": '{"topic": "GD/aa"}', "lastDeviceData": '{"online": false}'},
+                }
+            ]
+        },
     )
-    assert await account.devices("T") == [{"id": "AA", "sku": "H6022", "name": "Lamp", "topic": "GD/aa"}]
+    assert await account.devices("T") == [{"id": "AA", "sku": "H6022", "name": "Lamp", "topic": "GD/aa", "online": False}]
 
 
 async def test_platform_backoff_and_key_rejection(hass: HomeAssistant, aioclient_mock: AiohttpClientMocker) -> None:

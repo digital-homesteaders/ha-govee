@@ -49,10 +49,10 @@ class FakeAccount:
     def __init__(self, session: Any = None, client_id: str = "") -> None:
         self.client_id = client_id
         self.devices_list = [
-            {"id": LIGHT, "sku": "H6052", "name": "Aura", "topic": "GD/light"},
-            {"id": FAN, "sku": "H7111", "name": "Floor Fan", "topic": "GD/fan"},
-            {"id": LAN_LIGHT, "sku": "H6072", "name": "Lyra", "topic": "GD/lyra"},
-            {"id": "11:22", "sku": "H5179", "name": "Thermometer", "topic": None},
+            {"id": LIGHT, "sku": "H6052", "name": "Aura", "topic": "GD/light", "online": None},
+            {"id": FAN, "sku": "H7111", "name": "Floor Fan", "topic": "GD/fan", "online": None},
+            {"id": LAN_LIGHT, "sku": "H6072", "name": "Lyra", "topic": "GD/lyra", "online": None},
+            {"id": "11:22", "sku": "H5179", "name": "Thermometer", "topic": None, "online": None},
         ]
         self.needs_code = False
         self.codes: list[str | None] = []

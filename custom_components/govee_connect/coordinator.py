@@ -304,10 +304,16 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
             saved[d["id"]] = entry
             dev = self.devices.get(d["id"])
             if dev is None:
-                self.devices[d["id"]] = self._make_device(d["id"], entry)
+                dev = self.devices[d["id"]] = self._make_device(d["id"], entry)
             else:
                 dev.sku, dev.name, dev.topic, dev.caps = entry["sku"], entry["name"], entry["topic"], entry["caps"]
                 dev.kind = kind
+            # Govee's own online flag from the account list seeds health (a live report still wins:
+            # health_of weighs the cloud hint last). Offline devices are then skipped by the poll.
+            cloud = d.get("online")
+            online = self.health_of(dev, cloud if isinstance(cloud, bool) else None)
+            if online is not None:
+                dev.online = online
         for gone in [i for i in self.devices if i not in seen]:
             _LOGGER.info("Govee: %s is no longer on the account", self.devices[gone].name)
             self.devices.pop(gone)
@@ -408,10 +414,16 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
         self.async_update_listeners()
 
     async def _status_query_all(self, _now: Any = None) -> None:
-        if self.iot and self.iot.connected:
-            for dev in list(self.devices.values()):
-                if dev.topic:
-                    await self.iot.query_status(dev.topic)
+        """Refresh every device over its free channel, LAN-first like command routing: the LAN when it's
+        usable (lowest latency, and it works with no internet), otherwise the live MQTT link. This keeps
+        the Platform API poll to the devices that can't be read any other way."""
+        live = bool(self.iot and self.iot.connected)
+        for dev in list(self.devices.values()):
+            lan = self._saved("lan").get(dev.id) if self.lan_usable(dev) else None
+            if lan and self.lan:
+                self.lan.query(lan["ip"])
+            elif live and self.iot and dev.topic:
+                await self.iot.query_status(dev.topic)
 
     @callback
     def _iot_message(self, d: dict[str, Any]) -> None:
@@ -953,7 +965,13 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
             return
         await self._load_scenes()
         cutoff = self._now() - QUIET_S
-        quiet = [d for d in self.devices.values() if d.last_iot is None or d.last_iot < cutoff or d.kind == KIND_FAN]
+        # Offline devices (per the account list or a missed probe) aren't read over the API: MQTT push
+        # or the next discovery brings them back.
+        quiet = [
+            d
+            for d in self.devices.values()
+            if d.online is not False and (d.last_iot is None or d.last_iot < cutoff or d.kind == KIND_FAN)
+        ]
         await asyncio.gather(*(self.async_refresh_device(d, notify=False) for d in quiet))
 
     async def async_refresh_device(self, dev: GoveeDevice, notify: bool = True) -> None:
