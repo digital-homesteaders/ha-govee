@@ -34,6 +34,7 @@ from .const import (
     CONF_ACCOUNT_ID,
     CONF_ACCOUNT_TOPIC,
     CONF_API_KEY,
+    CONF_BLE,
     CONF_CLIENT_ID,
     CONF_IOT,
     CONF_LAN,
@@ -71,11 +72,25 @@ def _options_schema(options: Mapping[str, Any]) -> vol.Schema:
                 selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
             ),
             vol.Required(CONF_LAN, default=options.get(CONF_LAN, True)): bool,
+            vol.Required(CONF_BLE, default=options.get(CONF_BLE, False)): bool,
             vol.Required(CONF_POLL_MINUTES, default=str(options.get(CONF_POLL_MINUTES, DEFAULT_POLL_MINUTES))): selector.SelectSelector(
                 selector.SelectSelectorConfig(options=[str(m) for m in POLL_CHOICES], translation_key=CONF_POLL_MINUTES)
             ),
         }
     )
+
+
+def _bluetooth_available(hass: Any) -> bool:
+    """True if Home Assistant has a connectable Bluetooth adapter or proxy, so enabling the BLE
+    transport can actually do something."""
+    try:
+        from homeassistant.components import bluetooth
+    except ImportError:
+        return False
+    try:
+        return bool(bluetooth.async_scanner_count(hass, connectable=True))
+    except (RuntimeError, KeyError):  # the Bluetooth integration isn't set up
+        return False
 
 
 async def _check_api_key(flow: ConfigFlow | OptionsFlow, key: str) -> str | None:
@@ -256,13 +271,25 @@ class GoveeOptionsFlow(OptionsFlow):
         errors: dict[str, str] = {}
         if user_input is not None:
             key = (user_input.get(CONF_API_KEY) or "").strip()
-            error = await _check_api_key(self, key) if key != self.config_entry.options.get(CONF_API_KEY) else None
-            if error:
-                errors["base"] = error
+            turning_on_ble = user_input.get(CONF_BLE) and not self.config_entry.options.get(CONF_BLE)
+            if turning_on_ble and not _bluetooth_available(self.hass):
+                # Can't turn Bluetooth on without a connectable adapter/proxy: it would do nothing. Only
+                # gate the enable transition, so saving other options later never blocks when BLE is on
+                # and a proxy happens to be offline at that moment.
+                errors["base"] = "no_bluetooth"
             else:
-                return self.async_create_entry(
-                    data={CONF_API_KEY: key, CONF_LAN: user_input[CONF_LAN], CONF_POLL_MINUTES: int(user_input[CONF_POLL_MINUTES])}
-                )
+                error = await _check_api_key(self, key) if key != self.config_entry.options.get(CONF_API_KEY) else None
+                if error:
+                    errors["base"] = error
+                else:
+                    return self.async_create_entry(
+                        data={
+                            CONF_API_KEY: key,
+                            CONF_LAN: user_input[CONF_LAN],
+                            CONF_BLE: user_input[CONF_BLE],
+                            CONF_POLL_MINUTES: int(user_input[CONF_POLL_MINUTES]),
+                        }
+                    )
         return self.async_show_form(
             step_id="init",
             data_schema=_options_schema(user_input or self.config_entry.options),  # type: ignore[arg-type]

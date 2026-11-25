@@ -71,6 +71,12 @@ def guess_kind(sku: str | None) -> str | None:
     return KIND_LIGHT
 
 
+def is_rgbic(caps: dict[str, Any]) -> bool:
+    """RGBIC (segmented) models expose a segment colour/brightness capability; plain-RGB models don't.
+    Gates BLE: plain-RGB (ic=0) gets colour/CT-as-RGB over BLE; RGBIC (ic>0) gets native CT only."""
+    return any("segment" in str(i).lower() for i in (caps.get("instances") or []))
+
+
 def capability_summary(capabilities: list[dict[str, Any]]) -> dict[str, Any]:
     """The parts of a Platform API capability list the entities need: ranges, fan speeds and
     modes, and which instances exist."""
@@ -83,6 +89,14 @@ def capability_summary(capabilities: list[dict[str, Any]]) -> dict[str, Any]:
             out["brightness"] = [rng.get("min") or 0, rng.get("max") or 100]
         elif inst == "colorTemperatureK" and rng:
             out["ct"] = [rng.get("min") or CT_RANGE[0], rng.get("max") or CT_RANGE[1]]
+        elif inst == "segmentedColorRgb":
+            seg = _segment_range(p)
+            if seg is not None:
+                out["segments"] = seg  # [first index, count]
+        elif inst == "segmentedBrightness":
+            fields = {f.get("fieldName"): f for f in (p.get("fields") or [])}
+            r = (fields.get("brightness") or {}).get("range") or {}
+            out["segmentBrightness"] = [int(r.get("min") or 0), int(r.get("max") or 100)]
         elif inst == "workMode":
             fields = {f.get("fieldName"): f for f in (p.get("fields") or [])}
             modes = [[o.get("name"), o.get("value")] for o in ((fields.get("workMode") or {}).get("options") or [])]
@@ -95,6 +109,27 @@ def capability_summary(capabilities: list[dict[str, Any]]) -> dict[str, Any]:
                     out["speedMode"] = m[1]
                     out["speeds"] = sorted(o["value"] for o in speed_opt["options"] if o.get("value") is not None)
     return out
+
+
+def _segment_range(parameters: dict[str, Any]) -> list[int] | None:
+    """The addressable segment range on a segment_color_setting / segmentedColorRgb capability, as
+    `[first index, count]`. The `size` array bounds are 1-based display labels (so count is
+    size.max - size.min + 1); the first actual index is elementRange.min. elementRange.max is often
+    wrong in Govee's payloads and is ignored, matching govee2mqtt's supports_segmented_rgb."""
+    fields = {f.get("fieldName"): f for f in (parameters.get("fields") or [])}
+    seg = fields.get("segment") or {}
+    size = seg.get("size") or {}
+    elem = seg.get("elementRange") or {}
+    try:
+        label_min = int(size["min"])
+        label_max = int(size["max"])
+        index_min = int(elem["min"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    count = label_max - label_min + 1
+    if count <= 0:
+        return None
+    return [index_min, count]
 
 
 # ---------------------------------------------------------------- reports -> state
@@ -282,12 +317,19 @@ def preset_modes(caps: dict[str, Any]) -> list[str]:
 # ---------------------------------------------------------------- commands
 
 
+# Each send item carries `keys`: the optimistic-state keys it alone is responsible for. The coordinator
+# uses this to know which keys a given item set, so that on a partial failure (e.g. one item driven over
+# BLE while a sibling falls back to the API and fails) it rolls back only the keys of the item that
+# failed, not ones another transport already applied.
+
+
 def power(v: int) -> dict[str, Any]:
     return {
         "via": "iot",
         "cmd": "turn",
         "data": {"val": v},
         "api": {"type": "devices.capabilities.on_off", "instance": "powerSwitch", "value": v},
+        "keys": ["onOff"],
     }
 
 
@@ -297,6 +339,7 @@ def brightness_send(level: int) -> dict[str, Any]:
         "cmd": "brightness",
         "data": {"val": level},
         "api": {"type": "devices.capabilities.range", "instance": "brightness", "value": level},
+        "keys": ["brightness"],
     }
 
 
@@ -310,6 +353,7 @@ def color_send(rgb: dict[str, int]) -> dict[str, Any]:
             "instance": "colorRgb",
             "value": (rgb["r"] << 16) + (rgb["g"] << 8) + rgb["b"],
         },
+        "keys": ["color", "ct", "effect", "scene"],  # a colour also clears CT and any scene/effect
     }
 
 
@@ -319,6 +363,7 @@ def ct_send(k: int) -> dict[str, Any]:
         "cmd": "colorwc",
         "data": {"color": {"r": 0, "g": 0, "b": 0}, "colorTemInKelvin": k},
         "api": {"type": "devices.capabilities.color_setting", "instance": "colorTemperatureK", "value": k},
+        "keys": ["ct", "effect", "scene"],  # a CT set also clears any scene/effect
     }
 
 
@@ -356,6 +401,7 @@ def plan_light_on(
                     "instance": "diyScene" if scene[1] == "diy" else "lightScene",
                     "value": scene[2],
                 },
+                "keys": ["effect", "scene", "onOff"],
             }
         )
         plan.optimistic.update(effect=scene[0], scene=True, onOff=1)
@@ -406,6 +452,7 @@ def plan_fan_step(caps: dict[str, Any], step: int) -> Plan:
             "instance": "workMode",
             "value": {"workMode": caps["speedMode"], "modeValue": value},
         },
+        "keys": ["onOff", "workMode", "modeValue", "lastSpeed"],
     }
     return Plan([send], {"onOff": 1, "workMode": caps["speedMode"], "modeValue": value, "lastSpeed": value})
 
@@ -436,13 +483,73 @@ def plan_fan_mode(s: dict[str, Any], caps: dict[str, Any], name: str) -> Plan:
     send = {
         "via": "api",
         "api": {"type": "devices.capabilities.work_mode", "instance": "workMode", "value": {"workMode": m[1], "modeValue": 0}},
+        "keys": ["onOff", "workMode", "modeValue"],
     }
     return Plan([send], {"onOff": 1, "workMode": m[1], "modeValue": 0})
 
 
+def plan_segment(
+    caps: dict[str, Any],
+    labels: list[int],
+    *,
+    rgb: dict[str, int] | None = None,
+    brightness: int | None = None,
+) -> Plan:
+    """Paint or dim a set of segments. `labels` are 1-based display indices (as the Govee app
+    shows them); they're translated to the device's actual indices from `caps["segments"]`.
+    Exactly one of rgb or brightness must be given; both together run as two writes (brightness
+    first, then colour, matching the Govee app). Raises ValueError for anything out of range or
+    a device without segmented capabilities."""
+    seg = caps.get("segments")
+    if not seg:
+        raise ValueError("this device has no segmented colour capability")
+    first, count = int(seg[0]), int(seg[1])
+    if not labels:
+        raise ValueError("segments is empty")
+    deduped = sorted({int(n) for n in labels})
+    if any(n < 1 or n > count for n in deduped):
+        raise ValueError(f"segment must be between 1 and {count}")
+    indices = [first + n - 1 for n in deduped]  # 1-based label -> device index
+    if rgb is None and brightness is None:
+        raise ValueError("pass exactly one of rgb_color or brightness")
+    plan = Plan()
+    if brightness is not None:
+        lo, hi = caps.get("segmentBrightness") or [0, 100]
+        level = clamp(int(brightness), int(lo), int(hi))
+        plan.send.append(
+            {
+                "via": "api",
+                "api": {
+                    "type": "devices.capabilities.segment_color_setting",
+                    "instance": "segmentedBrightness",
+                    "value": {"segment": indices, "brightness": level},
+                },
+                "keys": [],
+            }
+        )
+    if rgb is not None:
+        value = (int(rgb.get("r", 0)) << 16) + (int(rgb.get("g", 0)) << 8) + int(rgb.get("b", 0))
+        plan.send.append(
+            {
+                "via": "api",
+                "api": {
+                    "type": "devices.capabilities.segment_color_setting",
+                    "instance": "segmentedColorRgb",
+                    "value": {"segment": indices, "rgb": value},
+                },
+                "keys": [],
+            }
+        )
+    return plan
+
+
 def plan_oscillation(on: bool) -> Plan:
     v = 1 if on else 0
-    send = {"via": "api", "api": {"type": "devices.capabilities.toggle", "instance": "oscillationToggle", "value": v}}
+    send = {
+        "via": "api",
+        "api": {"type": "devices.capabilities.toggle", "instance": "oscillationToggle", "value": v},
+        "keys": ["oscillation"],
+    }
     return Plan([send], {"oscillation": v})
 
 

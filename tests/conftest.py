@@ -14,6 +14,7 @@ import pytest
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.govee_connect import ble as _ble  # noqa: F401  (imported so patch targets resolve)
 from custom_components.govee_connect import mapping
 from custom_components.govee_connect.api import (
     GoveeApiError,
@@ -216,9 +217,51 @@ class FakeLan:
         return True
 
 
+class FakeBle:
+    instances: list[FakeBle] = []
+
+    def __init__(self, hass: Any, on_status: Any, on_found: Any) -> None:
+        self.hass = hass
+        self.on_status = on_status
+        self.on_found = on_found
+        self.running = True
+        self.in_range: set[str] = set()  # MACs treated as reachable (test sets these)
+        self.commands: list[tuple[str, list[bytes]]] = []
+        self.encrypted_hints: list[bool] = []  # the encrypted_hint passed with each command
+        self.ok = True  # whether command() succeeds
+        self.readback: dict[str, Any] = {}  # state the device "notifies" back during a command (read-back)
+        FakeBle.instances.append(self)
+
+    async def start(self) -> bool:
+        return True
+
+    def stop(self) -> None:
+        self.running = False
+
+    def watch(self, macs: Any, fan_macs: Any = ()) -> None:
+        self.watched = {m.upper() for m in macs}
+        self.fan_watched = {m.upper() for m in fan_macs}
+
+    def known(self, mac: str) -> bool:
+        return mac.upper() in self.in_range
+
+    async def command(self, mac: str, frames: list[bytes], *, read_back: bool = True, encrypted_hint: bool = False) -> bool:
+        self.commands.append((mac.upper(), list(frames)))
+        self.encrypted_hints.append(encrypted_hint)
+        if read_back and self.readback:  # simulate the device notifying its state back mid-command
+            self.on_status(mac.upper(), dict(self.readback))
+        return self.ok
+
+    async def query(self, mac: str) -> bool:
+        return await self.command(mac, [], read_back=True)
+
+    def report(self, mac: str, state: dict[str, Any]) -> None:
+        self.on_status(mac.upper(), state)
+
+
 @pytest.fixture
 def fakes() -> Generator[dict[str, Any]]:
-    for cls in (FakeAccount, FakePlatform, FakeIot, FakeLan):
+    for cls in (FakeAccount, FakePlatform, FakeIot, FakeLan, FakeBle):
         cls.instances.clear()
     with (
         patch("custom_components.govee_connect.AccountClient", FakeAccount),
@@ -227,12 +270,13 @@ def fakes() -> Generator[dict[str, Any]]:
         patch("custom_components.govee_connect.config_flow.PlatformClient", FakePlatform),
         patch("custom_components.govee_connect.coordinator.IotClient", FakeIot),
         patch("custom_components.govee_connect.coordinator.LanClient", FakeLan),
+        patch("custom_components.govee_connect.ble.BleClient", FakeBle),
         patch("custom_components.govee_connect.coordinator.tls_context", lambda iot: None),
     ):
         yield {}
 
 
-def entry_for(api_key: str = "key", lan: bool = True) -> MockConfigEntry:
+def entry_for(api_key: str = "key", lan: bool = True, ble: bool = False) -> MockConfigEntry:
     return MockConfigEntry(
         domain=DOMAIN,
         unique_id=EMAIL,
@@ -245,7 +289,7 @@ def entry_for(api_key: str = "key", lan: bool = True) -> MockConfigEntry:
             "account_topic": "GA/account",
             "iot": {"endpoint": "x-ats.iot.us-east-1.amazonaws.com", "cert_pem": "C", "key_pem": "K"},
         },
-        options={"api_key": api_key, "lan": lan, "poll_minutes": 5},
+        options={"api_key": api_key, "lan": lan, "ble": ble, "poll_minutes": 5},
     )
 
 
@@ -260,8 +304,8 @@ class Clock:
         self.t += s
 
 
-async def setup(hass: HomeAssistant, api_key: str = "key", lan: bool = True) -> tuple[MockConfigEntry, GoveeCoordinator]:
-    entry = entry_for(api_key, lan)
+async def setup(hass: HomeAssistant, api_key: str = "key", lan: bool = True, ble: bool = False) -> tuple[MockConfigEntry, GoveeCoordinator]:
+    entry = entry_for(api_key, lan, ble)
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()

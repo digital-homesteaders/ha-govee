@@ -16,7 +16,7 @@ from .api import AccountClient, PlatformClient
 from .const import CONF_API_KEY, CONF_CLIENT_ID, DOMAIN
 from .coordinator import GoveeConfigEntry, GoveeCoordinator
 
-PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.FAN, Platform.LIGHT, Platform.SENSOR]
+PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.FAN, Platform.LIGHT, Platform.SENSOR, Platform.SWITCH]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 

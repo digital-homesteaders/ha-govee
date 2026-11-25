@@ -4,11 +4,12 @@
   "codeowners": [],
   "config_flow": true,
   "dependencies": [],
+  "after_dependencies": ["bluetooth"],
   "documentation": "https://github.com/digital-homesteaders/ha-govee",
   "integration_type": "hub",
   "iot_class": "cloud_push",
   "issue_tracker": "https://github.com/digital-homesteaders/ha-govee/issues",
   "loggers": ["custom_components.govee_connect", "aiomqtt"],
   "requirements": ["aiomqtt>=2.0.0"],
-  "version": "0.1.0"
+  "version": "0.3.0"
 }

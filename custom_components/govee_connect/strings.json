@@ -43,16 +43,19 @@
         "data": {
           "api_key": "Govee API key",
           "lan": "Control lights directly over your home network when they allow it",
+          "ble": "Control devices over Bluetooth when they're in range (experimental)",
           "poll_minutes": "Check devices that haven't sent a live update recently (using the API) every"
         },
         "data_description": {
-          "lan": "Turn on LAN Control in the Govee Home app: device > settings."
+          "lan": "Turn on LAN Control in the Govee Home app: device > settings.",
+          "ble": "A local fallback used only when neither the network nor the live cloud link can reach a device. Needs a Bluetooth adapter or ESP32 proxy set up in Home Assistant."
         }
       }
     },
     "error": {
       "invalid_api_key": "Govee rejected this API key. Check it was copied whole; requesting a new key cancels the old one.",
-      "cannot_connect": "Couldn't reach Govee."
+      "cannot_connect": "Couldn't reach Govee.",
+      "no_bluetooth": "No connectable Bluetooth adapter or ESP32 proxy is set up in Home Assistant, so Bluetooth can't be enabled. Set one up first, then turn this on."
     }
   },
   "selector": {
@@ -63,8 +66,11 @@
   "entity": {
     "binary_sensor": {"live_connection": {"name": "Live connection"}},
     "sensor": {
-      "transport": {"name": "Transport", "state": {"local": "Local (LAN)", "cloud-live": "Cloud (live)", "cloud-api": "Cloud (API)"}},
+      "transport": {"name": "Transport", "state": {"local": "Local (LAN)", "local-ble": "Local (Bluetooth)", "cloud-live": "Cloud (live)", "cloud-api": "Cloud (API)"}},
       "api_requests_left": {"name": "API requests left today"}
+    },
+    "switch": {
+      "prefer_bluetooth": {"name": "Prefer Bluetooth"}
     }
   },
   "services": {
@@ -82,6 +88,20 @@
       "name": "Set scene",
       "description": "Runs a scene by name; part of the name is enough.",
       "fields": {"name": {"name": "Name", "description": "The scene's name, or part of it."}}
+    },
+    "set_ripple_colors": {
+      "name": "Set ripple colours",
+      "description": "Sets the H60B0 ripple zone's Custom palette (up to 7 colours) and runs the Custom effect.",
+      "fields": {"colors": {"name": "Colours", "description": "Up to 7 RRGGBB hex colours, e.g. FF0000."}}
+    },
+    "set_segment": {
+      "name": "Set segment",
+      "description": "Paints or dims one or more segments of an addressable RGBIC strip (needs the Govee API key). Pass a colour or a brightness.",
+      "fields": {
+        "segments": {"name": "Segments", "description": "1-based segment numbers, as the Govee app shows them."},
+        "rgb_color": {"name": "Colour", "description": "The colour to paint these segments."},
+        "brightness": {"name": "Brightness", "description": "The brightness percent for these segments."}
+      }
     }
   }
 }

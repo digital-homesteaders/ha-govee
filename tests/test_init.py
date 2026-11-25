@@ -11,7 +11,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 
-from custom_components.govee_connect import scenes
+from custom_components.govee_connect import ble_codec, scenes
 from custom_components.govee_connect.const import CONFIRM_TIMEOUT_S, DOMAIN, LAN_STALE_S, PROBE_WAIT_S
 from custom_components.govee_connect.coordinator import GoveeCoordinator
 from custom_components.govee_connect.diagnostics import async_get_config_entry_diagnostics
@@ -23,6 +23,7 @@ from .conftest import (
     LIGHT,
     Clock,
     FakeAccount,
+    FakeBle,
     FakeIot,
     FakeLan,
     FakePlatform,
@@ -209,6 +210,45 @@ async def test_scene_services_cycle(hass: HomeAssistant, fakes: None) -> None:
         raise AssertionError("expected an error")
 
 
+async def test_set_segment_service(hass: HomeAssistant, fakes: None) -> None:
+    await setup(hass)
+    platform = FakePlatform.instances[0]
+    # A colour write: labels 1 and 3 translate to device indices 0 and 2; RGB packed into one int.
+    await call(hass, DOMAIN, "set_segment", AURA, segments=[1, 3], rgb_color=[255, 128, 0])
+    assert platform.controls[-1][1] == {
+        "type": "devices.capabilities.segment_color_setting",
+        "instance": "segmentedColorRgb",
+        "value": {"segment": [0, 2], "rgb": 0xFF8000},
+    }
+    # A brightness write on its own.
+    await call(hass, DOMAIN, "set_segment", AURA, segments=[5], brightness=50)
+    assert platform.controls[-1][1]["instance"] == "segmentedBrightness"
+    assert platform.controls[-1][1]["value"] == {"segment": [4], "brightness": 50}
+    # Both together: brightness before colour, as the Govee app sends them.
+    before = len(platform.controls)
+    await call(hass, DOMAIN, "set_segment", AURA, segments=[2], rgb_color=[1, 2, 3], brightness=75)
+    assert [c[1]["instance"] for c in platform.controls[before:]] == ["segmentedBrightness", "segmentedColorRgb"]
+    # Out-of-range label is the user's mistake and raises cleanly.
+    try:
+        await call(hass, DOMAIN, "set_segment", AURA, segments=[99], rgb_color=[1, 1, 1])
+    except HomeAssistantError as err:
+        assert "between 1 and 15" in str(err)
+    else:
+        raise AssertionError("expected an error")
+
+
+async def test_set_segment_without_caps(hass: HomeAssistant, fakes: None) -> None:
+    # A device with no segmented capability errors cleanly. Strip Aura's caps so the service checks hit.
+    _, coordinator = await setup(hass)
+    coordinator.devices[LIGHT].caps = {**coordinator.devices[LIGHT].caps, "segments": None, "instances": []}
+    try:
+        await call(hass, DOMAIN, "set_segment", AURA, segments=[1], rgb_color=[1, 1, 1])
+    except HomeAssistantError as err:
+        assert "no addressable segments" in str(err)
+    else:
+        raise AssertionError("expected an error")
+
+
 async def test_mode_learning(hass: HomeAssistant, fakes: None) -> None:
     _, coordinator = await setup(hass)
     clock = clocked(coordinator)
@@ -339,6 +379,22 @@ async def test_diagnostics_redacted(hass: HomeAssistant, fakes: None) -> None:
     for secret in ("owner@example.com", "tok-123", "GA/account", entry.data["client_id"], "'K'"):
         assert secret not in text
     assert diag["account"]["live"]["connected"] is True and len(diag["account"]["devices"]) == 3
+
+
+async def test_diagnostics_reports_each_transport_status(hass: HomeAssistant, fakes: None) -> None:
+    # Diagnostics give every device a per-transport status: LAN (only once it's answered a scan),
+    # Bluetooth, the live cloud link and the cloud API.
+    entry, coord = await setup(hass, ble=True)
+    dev = coord.devices[LAN_LIGHT]
+    coord._saved("lan")[dev.id] = {"ip": "192.0.2.9", "at": coord._now()}  # LAN-reachable
+    FakeBle.instances[0].in_range.add(ble_codec.mac_of(dev.id))  # in BLE range
+    diag = await async_get_config_entry_diagnostics(hass, entry)
+    tr = diag["account"]["devices"][dev.short_id]["transports"]
+    assert set(tr) == {"lan", "ble", "cloud_live", "cloud_api"}
+    assert tr == {"lan": "ready", "ble": "ready", "cloud_live": "ready", "cloud_api": "ready"}
+    # A device that's never answered a LAN scan and isn't in BLE range reports that, not a false "ready".
+    other = diag["account"]["devices"][coord.devices[LIGHT].short_id]["transports"]
+    assert other["lan"] == "unsupported" and other["ble"] == "out of range"
 
 
 async def test_unload(hass: HomeAssistant, fakes: None) -> None:

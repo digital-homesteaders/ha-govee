@@ -7,6 +7,7 @@ DOMAIN = "govee_connect"
 CONF_API_KEY = "api_key"
 CONF_POLL_MINUTES = "poll_minutes"
 CONF_LAN = "lan"
+CONF_BLE = "ble"
 CONF_CLIENT_ID = "client_id"
 CONF_TOKEN = "token"
 CONF_ACCOUNT_ID = "account_id"
@@ -23,7 +24,7 @@ KIND_FAN = "fan"
 TYPE_KIND = {"devices.types.light": KIND_LIGHT, "devices.types.fan": KIND_FAN}
 
 # How a device was last reached, as the transport sensor shows it.
-TRANSPORTS = {"lan": "local", "iot": "cloud-live", "api": "cloud-api"}
+TRANSPORTS = {"lan": "local", "ble": "local-ble", "iot": "cloud-live", "api": "cloud-api"}
 
 STORAGE_VERSION = 1
 
@@ -59,6 +60,10 @@ MODE_QUERY_S = 3
 SCENES_RETRY_S = 30 * 60
 # Fans report only power live: read speed and mode this long after power changes.
 FAN_REFRESH_S = 2
+# When BLE physically drove the fan the cloud is briefly stale, so the speed/mode re-read waits this
+# much longer for the device to auto-report to the cloud first — an immediate read would revert the
+# just-set power. BLE reads power back itself but not speed/mode, so the read is still needed.
+FAN_REFRESH_BLE_S = 8
 
 # MQTT command confirmation.
 CONFIRM_QUERY_S = 1.5

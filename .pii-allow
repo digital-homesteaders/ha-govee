@@ -1,0 +1,11 @@
+# Test-only key material generated for the fixtures; not real credentials.
+forbidden file tests/fixtures/(cert|key8)\.pem$
+forbidden file tests/fixtures/test\.p12$
+matches .*PRIVATE KEY.*: tests/
+matches .*: tests/DriverFlowTest\.groovy:.*TOKEN = "tok-
+matches .*PRIVATE KEY.*: tests/test_api\.py
+# Govee device-id placeholders: the scanner reads the trailing 6 octets of an 8-octet device id as a MAC.
+# These encode the SKU (60:52 = H6052, 60:72 = H6072, 60:B0 = H60B0, 71:11 = H7111) and are not real hardware.
+real-looking MAC CC:DD:EE:FF:(60:52|60:72|60:B0|71:11):
+# Stock fake MACs used in BLE routing and codec tests (never real hardware).
+real-looking MAC (11:22:33:44:55:[0-9a-fA-F]{2}|AA:BB:CC:DD:(EE:(10|11)|AA:FF|AB:00)):

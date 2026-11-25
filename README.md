@@ -27,6 +27,16 @@ routing, confirmation and fall-back logic.
   differs by model. The integration learns each light's numbers from the reports that follow its own
   colour and scene commands. After that, a scene started anywhere shows in the light's `scene`
   attribute (`unknown` if Home Assistant didn't start it), and a plain colour clears it.
+- **Bluetooth (experimental, off by default).** With *Bluetooth* turned on in Options and a
+  Bluetooth adapter or ESP32 proxy set up in Home Assistant, a device in range can be driven over BLE
+  when neither the LAN nor the live cloud link can reach it (the order is LAN → live cloud → BLE →
+  API). A device's **Prefer Bluetooth** switch moves BLE above LAN and the live cloud link for that
+  device, so it's driven over BLE first while it's in range — useful for local-only control or a
+  device that behaves better over BLE. Plaintext lights get power, brightness, colour and colour
+  temperature (and scenes on plain-RGB models); RGBIC lights get power, brightness and colour
+  temperature; fans — which use Govee's encrypted BLE session — get power and speed. Anything a model
+  doesn't do over BLE falls back to the API. BLE also reads a device's state back, so changes show up
+  even on this path.
 - **Health.** A device not heard from for 16 minutes is asked directly (LAN and MQTT). If it doesn't
   answer where silence means something, it becomes unavailable and stays that way, even across a
   restart, until it's heard from again. Govee's own cloud flag has said "online" for a light that
@@ -48,8 +58,8 @@ password: that lives only in the sign-in dialog while the code is awaited. When 
 expires, devices keep working (the certificate is valid for decades) and Home Assistant asks you to
 sign in again to pick up new devices.
 
-**Options:** the API key, LAN control on/off, and how often the API reads devices with no recent
-live report (2–30 minutes, default 5).
+**Options:** the API key, LAN control on/off, Bluetooth on/off (experimental, off by default), and
+how often the API reads devices with no recent live report (2–30 minutes, default 5).
 
 ### The API key
 
@@ -70,7 +80,8 @@ pauses the API for an hour and warns once. The **API requests left today** senso
 |---|---|
 | `light.*` | on/off, brightness, HS colour, colour temperature (range from the API), effects = scenes, flash |
 | `fan.*` | on/off (live); speed percentage, preset modes (Auto, Sleep, Nature, Turbo, Custom) and oscillation with the API key |
-| `sensor.*_transport` | how the device was last reached: `local` (LAN), `cloud-live` (MQTT) or `cloud-api` |
+| `sensor.*_transport` | how the device was last reached: `local` (LAN), `local-ble` (Bluetooth), `cloud-live` (MQTT) or `cloud-api` |
+| `switch.*_prefer_bluetooth` | only with Bluetooth enabled: drive this device over BLE first (above LAN and the live cloud link) while it's in range, instead of BLE being just the fallback. Out of range, normal routing applies |
 | `binary_sensor.govee_account_live_connection` | the MQTT session |
 | `sensor.govee_account_api_requests_left_today` | from the API's response headers |
 
@@ -93,6 +104,11 @@ data:
   scenes: [Sunrise, Forest, "DIY: Movie night"]
 ```
 
+- `govee_connect.set_segment`: paint or dim one or more segments of an addressable RGBIC strip
+  (H612B and most RGBIC strips). `segments` are 1-based labels as the Govee app shows them;
+  pass `rgb_color` to paint them, `brightness` to dim them, or both together.
+  Needs the Govee API key (it goes through the Platform API only). See `docs/segment-control.md`.
+
 ## Coming from the Hubitat app
 
 | Hubitat | Home Assistant |
@@ -108,6 +124,7 @@ data:
 | Flash (5 blinks) | `flash: long` (`short` is one blink) |
 | Start/Stop Level Change (hold to dim) | not ported: use `brightness_step_pct` from the remote's automation |
 | Fan speed names, `cycleSpeed`, `setSpeedLevel` | percentage (each step is 100/n %), `fan.increase_speed` |
+| (no Bluetooth on the hub) | optional **Bluetooth** transport as a local fallback — Home Assistant only |
 
 The two can run on the same Govee account at the same time. Each uses its own client id
 (`uuid5(DNS, "ha-govee:" + email)` here), so Govee may email a code once for Home Assistant.

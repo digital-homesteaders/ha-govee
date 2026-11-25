@@ -10,13 +10,14 @@ the next way, and repeated misses pause that way for the device.
 from __future__ import annotations
 
 import asyncio
+import base64
 import functools
 import logging
 import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
@@ -25,7 +26,7 @@ from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
-from . import mapping, scenes
+from . import ble_codec, mapping, scenes
 from .api import (
     AccountClient,
     GoveeError,
@@ -36,6 +37,7 @@ from .api import (
 from .const import (
     CONF_ACCOUNT_ID,
     CONF_ACCOUNT_TOPIC,
+    CONF_BLE,
     CONF_CLIENT_ID,
     CONF_IOT,
     CONF_LAN,
@@ -46,6 +48,7 @@ from .const import (
     DEFAULT_POLL_MINUTES,
     DISCOVERY_MAX_AGE_S,
     DOMAIN,
+    FAN_REFRESH_BLE_S,
     FAN_REFRESH_S,
     FLASH_S,
     IOT_MISSES_TO_API,
@@ -75,6 +78,9 @@ from .const import (
 )
 from .iot import IotClient, tls_context
 from .lan import LanClient
+
+if TYPE_CHECKING:
+    from .ble import BleClient
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -114,6 +120,9 @@ class GoveeDevice:
     # Unconfirmed LAN/MQTT commands, and the latest value sent per key.
     pending: list[dict[str, Any]] = field(default_factory=list)
     intent: dict[str, Any] = field(default_factory=dict)
+    # Optimistic per-zone state for multi-zone lights (H60B0 side/ripple): the device reports only
+    # aggregate state, so what each zone was last set to is tracked here (keyed by zone name).
+    zones: dict[str, dict[str, Any]] = field(default_factory=dict)
     iot_misses: int = 0
     lan_misses: int = 0
     lan_off: float | None = None
@@ -140,17 +149,25 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
         if platform:
             platform.on_key_rejected = self.async_update_listeners
         self.lan_enabled = bool(entry.options.get(CONF_LAN, True))
+        self.ble_enabled = bool(entry.options.get(CONF_BLE, False))
         self.devices: dict[str, GoveeDevice] = {}
         self.unsupported: list[str] = []
         self.needs_sign_in = False
         self.iot: IotClient | None = None
         self.lan: LanClient | None = None
+        self.ble: BleClient | None = None
+        self._ble_macs: dict[str, str] = {}  # BLE MAC -> device id
         self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}")
         self._data: dict[str, Any] = {}
         self._timers: dict[str, asyncio.TimerHandle] = {}
         self._lan_ips: dict[str, str] = {}
         self._libs: dict[str, dict[str, Any]] = {}
         self._lib_fetching: dict[str, float] = {}
+        # While a BLE command reads state back, the keys its notifications confirm (so an API-fallback
+        # failure in the same command can't roll those confirmed values back). None outside a command.
+        # Per-command BLE read-back collectors, keyed by device MAC, so concurrent BLE commands to
+        # different devices don't clobber each other's confirmed-key sets (see _send_ble / _report).
+        self._ble_readback: dict[str, set[str]] = {}
         self._scenes_tried: dict[str, float] = {}
         self._health_from: float | None = None
         self._unsub: list[Callable[[], None]] = []
@@ -184,6 +201,8 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
         await self._start_iot()
         if self.lan_enabled:
             await self._start_lan()
+        if self.ble_enabled:
+            await self._start_ble()
         self._unsub.append(async_track_time_interval(self.hass, self._hourly, timedelta(hours=1)))
         self._unsub.append(async_track_time_interval(self.hass, self._status_query_all, timedelta(seconds=STATUS_QUERY_S)))
         self._spawn(self._load_scenes(), "scenes")
@@ -232,11 +251,71 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
         if self.lan:
             self.lan.scan()
 
+    async def _start_ble(self) -> None:
+        """Start BLE discovery over Home Assistant's Bluetooth stack, if it's available. Optional:
+        a missing/unset Bluetooth stack just leaves BLE off (lights/fans still work on LAN/IoT/API)."""
+        try:
+            from .ble import BleClient
+        except ImportError as err:
+            _LOGGER.warning("Govee: BLE is enabled but the Bluetooth stack isn't available: %s", err)
+            return
+        client = BleClient(self.hass, self._ble_status, self._ble_found)
+        # Set the address match set BEFORE start(): HA replays its already-known adverts to the callback
+        # the moment it's registered, so if `watch()` ran afterwards we'd miss every device HA already saw.
+        client.watch(*self._ble_watch_macs())
+        if not await client.start():
+            _LOGGER.warning("Govee: BLE is enabled but no connectable Bluetooth adapter/proxy is set up")
+            return
+        self.ble = client
+        _LOGGER.debug("Govee: BLE discovery started")
+
+    def _ble_watch_macs(self) -> tuple[list[str], list[str]]:
+        """(all device BLE addresses, the fan subset). Fans advertise on their base MAC + 1, so the
+        client only applies the +1 tolerance to them."""
+        macs = [ble_codec.mac_of(d.id) for d in self.devices.values()]
+        fans = [ble_codec.mac_of(d.id) for d in self.devices.values() if d.kind == KIND_FAN]
+        return macs, fans
+
+    def _watch_ble(self) -> None:
+        """Tell the BLE client which addresses are ours, so it registers their adverts by MAC even when
+        the advert carries no name/service (the usual case through proxies). Refreshed after discovery."""
+        if self.ble:
+            self.ble.watch(*self._ble_watch_macs())
+
+    def _dev_by_mac(self, mac: str) -> GoveeDevice | None:
+        mac = mac.upper()
+        dev = self.devices.get(self._ble_macs.get(mac, ""))
+        if dev is None:
+            for d in self.devices.values():
+                if ble_codec.mac_of(d.id) == mac:
+                    self._ble_macs[mac] = d.id
+                    return d
+            return None
+        return dev
+
+    @callback
+    def _ble_found(self, mac: str, sku: str | None) -> None:
+        dev = self._dev_by_mac(mac)
+        if dev is not None:
+            _LOGGER.debug("Govee: %s reachable over BLE (%s)", dev.name, mac)
+        else:
+            # Heard a Govee device a proxy can reach, but its BLE address doesn't match any configured
+            # device's id prefix — a device-id -> MAC mismatch (vs. simply out of range = no line at all).
+            _LOGGER.debug("Govee: BLE heard %s (%s) but it matches no configured device", mac, sku or "?")
+
+    @callback
+    def _ble_status(self, mac: str, state: dict[str, Any]) -> None:
+        dev = self._dev_by_mac(mac)
+        if dev is not None:
+            self._report(dev, state, "ble")
+
     async def async_shutdown(self) -> None:
         # The transports first: a report arriving while they stop must not set new timers.
         self._closing = True
         if self.lan:
             self.lan.stop()
+        if self.ble:
+            self.ble.stop()
         if self.iot:
             await self.iot.stop()
         for unsub in self._unsub:
@@ -321,6 +400,7 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
         self.unsupported = unsupported
         self.needs_sign_in = False
         self._data["discovered_at"] = self._now()
+        self._watch_ble()  # devices may have changed: refresh the BLE address match set
         self._save()
         _LOGGER.info("Govee: found %d device(s)%s", len(self.devices), f", {len(unsupported)} not supported yet" if unsupported else "")
 
@@ -449,13 +529,24 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
         self._report(dev, self._settle_pending(dev, data), "lan")
 
     def _report(self, dev: GoveeDevice, st: dict[str, Any], via: str) -> None:
-        """A report over MQTT or the LAN (Hubitat's iotMessage)."""
-        dev.last_iot = self._now()
+        """A report over MQTT, the LAN (Hubitat's iotMessage) or BLE."""
+        # A BLE report means the device is reachable over Bluetooth now; it must NOT refresh the
+        # network "last heard" (last_iot), or a Wi-Fi/cloud outage would be masked and silent_since
+        # cleared. Over BLE the device is simply reachable; otherwise health is the network verdict.
+        if via != "ble":
+            dev.last_iot = self._now()
         if via == "iot":
             self._note_status_answer(dev)
         s = mapping.normalize_iot(st)
-        # Govee's own connected: false wins; otherwise the device was just heard from.
-        online = False if s.pop("online", None) is False else self.health_of(dev)
+        # Govee's own connected: false wins; otherwise the device was just heard from — over BLE that
+        # just means "reachable now", elsewhere it's the network health verdict.
+        online: bool | None
+        if s.pop("online", None) is False:
+            online = False
+        elif via == "ble":
+            online = True
+        else:
+            online = self.health_of(dev)
         dev.transport = via
         if online is not None:
             dev.online = online
@@ -465,6 +556,10 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
                 s.update(self._scene_from_mode(dev, s["mode"], before))
             power_changed = "onOff" in s and s["onOff"] != dev.state.get("onOff")
             dev.merge(s)
+            if via == "ble":
+                bucket = self._ble_readback.get(ble_codec.mac_of(dev.id))
+                if bucket is not None:
+                    bucket.update(s)  # confirmed over BLE this command: don't roll back on fallback error
             # Fans report only power live: read speed and mode (from the API alone) once power changes.
             if dev.kind == KIND_FAN and power_changed and self.platform:
                 self._later(f"fan {dev.id}", FAN_REFRESH_S, lambda: self._spawn(self.async_refresh_device(dev), "fan read"))
@@ -524,15 +619,99 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
             return False
         return dev.lan_off is None or self._now() - dev.lan_off > LAN_OFF_S
 
+    def ble_usable(self, dev: GoveeDevice) -> str | None:
+        """The device's BLE MAC if BLE is enabled, running and the device is in range now, else None."""
+        if not self.ble_enabled or not self.ble or not self.ble.running:
+            return None
+        mac = ble_codec.mac_of(dev.id)
+        return mac if self.ble.known(mac) else None
+
+    def ble_prefers(self, dev: GoveeDevice) -> bool:
+        """The user flagged this device "prefer Bluetooth" (its switch): route it BLE-first when it's
+        in range, instead of only as the LAN/live fallback."""
+        return dev.id in self._saved("ble_prefer")
+
+    def set_ble_prefer(self, dev: GoveeDevice, on: bool) -> None:
+        """Turn the per-device Bluetooth preference on or off, and remember it across restarts."""
+        saved = self._saved("ble_prefer")
+        if on:
+            saved[dev.id] = True
+        elif saved.pop(dev.id, None) is None:
+            return
+        self._save()
+        self.async_update_listeners()
+
     def route(self, dev: GoveeDevice) -> tuple[bool, str | None]:
         """(MQTT usable, LAN address or None) for this device's commands now."""
         live = bool(self.iot and self.iot.connected and dev.topic and not (self.platform and self.api_only(dev)))
         ip = self._saved("lan")[dev.id]["ip"] if self.lan_usable(dev) else None
         return live, ip
 
+    def _ble_mac(self, dev: GoveeDevice, live: bool, ip: str | None) -> str | None:
+        """The device's BLE MAC when a command should take Bluetooth now: a "prefer Bluetooth" device
+        while it's in range, or any in-range device when neither the LAN nor the live cloud is up.
+        Otherwise None. command_route() and async_command() both route through this one policy."""
+        usable = self.ble_usable(dev)
+        return usable if usable and (self.ble_prefers(dev) or (not ip and not live)) else None
+
     def command_route(self, dev: GoveeDevice) -> str:
+        """The transport a command would take now: a "prefer Bluetooth" device goes BLE-first when in
+        range; otherwise LAN -> IoT (live) -> BLE -> API."""
         live, ip = self.route(dev)
-        return "lan" if ip else ("iot" if live else "api")
+        if self._ble_mac(dev, live, ip):
+            return "ble"
+        if ip:
+            return "lan"
+        if live:
+            return "iot"
+        return "api"
+
+    def _device_transports(self, dev: GoveeDevice) -> dict[str, str]:
+        """Each transport's status for this device right now (for diagnostics): LAN (only once the
+        device has answered a LAN scan), Bluetooth, the live cloud link (MQTT) and the cloud API."""
+        t = self._now()
+        lan = self._saved("lan").get(dev.id)
+        if not self.lan_enabled:
+            lan_status = "disabled"
+        elif not lan or not lan.get("ip"):
+            lan_status = "unsupported"  # never answered a LAN scan (LAN control off on the device, or no WiFi)
+        elif dev.lan_off is not None and t - dev.lan_off <= LAN_OFF_S:
+            lan_status = "paused"
+        elif self.lan_usable(dev):
+            lan_status = "ready"
+        else:
+            lan_status = "stale"  # had an address, but no scan answer within LAN_STALE_S
+
+        if not self.ble_enabled:
+            ble_status = "disabled"
+        elif not (self.ble and self.ble.running):
+            ble_status = "starting"
+        elif self.ble_usable(dev):
+            ble_status = "preferred" if self.ble_prefers(dev) else "ready"
+        else:
+            ble_status = "out of range"
+
+        if not self.iot:
+            live_status = "disabled"
+        elif not dev.topic:
+            live_status = "unsupported"
+        elif not self.iot.connected:
+            live_status = "disconnected"
+        elif self.platform and self.api_only(dev):
+            live_status = "ignored"  # the device ignored live commands, so they go to the API for now
+        else:
+            live_status = "ready"
+
+        if not self.platform:
+            api_status = "no key"
+        elif self.platform.key_rejected:
+            api_status = "rejected"
+        elif self.platform.pause_left() > 0:
+            api_status = "paused"
+        else:
+            api_status = "ready"
+
+        return {"lan": lan_status, "ble": ble_status, "cloud_live": live_status, "cloud_api": api_status}
 
     async def async_command(self, dev: GoveeDevice, build: Callable[[], mapping.Plan], *, stepping: bool = False) -> None:
         """Plan a command with a mapping function, show it at once, and send it. A ValueError from the
@@ -545,13 +724,87 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
         except ValueError as err:
             raise HomeAssistantError(f"{dev.name}: {err}") from err
         live, ip = self.route(dev)
+        # BLE normally sits between the live cloud link and the API (tried only when LAN and MQTT are
+        # both unavailable), but a device flagged "prefer Bluetooth" goes BLE-first while it's in range.
+        mac = self._ble_mac(dev, live, ip)
         was_on = dev.state.get("onOff") == 1
         before = {k: dev.state.get(k) for k in plan.optimistic}
         # Shown at once; put back if a send fails.
         dev.merge(plan.optimistic)
         self.async_update_listeners()
         error: str | None = None
-        for item in plan.send:
+        ble_drove = False  # did BLE physically drive the device (so the cloud's state is briefly stale)?
+        ble_kept: set[str] = set()  # optimistic keys BLE applied (frames sent, or a read-back confirmed)
+        if mac:
+            error, ble_drove, ble_kept = await self._send_ble(dev, mac, plan, was_on, live=live, ip=ip)
+        else:
+            error = await self._send_items(dev, plan.send, live=live, ip=ip, was_on=was_on)
+        if error:
+            # A send failed, so put optimistic values back — except ones BLE already applied on the
+            # device (rolling those to the pre-command state would revert the truth). This keeps a
+            # BLE-driven change (e.g. brightness) when a *separate* item fell back to the API and failed.
+            for k, v in before.items():
+                if k not in ble_kept and dev.state.get(k) == plan.optimistic[k]:
+                    dev.state[k] = v
+        elif dev.kind == KIND_FAN and self.platform and "onOff" in plan.optimistic and before.get("onOff") != plan.optimistic["onOff"]:
+            # Fans report only power live (BLE reads power back too, but not speed/mode), so a power
+            # change schedules an API re-read of speed/mode. When BLE physically drove the fan the cloud
+            # is briefly stale and an immediate read would revert the just-set power, so wait for the
+            # device to auto-report to the cloud first (FAN_REFRESH_BLE_S); otherwise read promptly.
+            delay = FAN_REFRESH_BLE_S if ble_drove else FAN_REFRESH_S
+            self._later(f"fan {dev.id}", delay, lambda: self._spawn(self.async_refresh_device(dev), "fan read"))
+        if "scene" in plan.optimistic and dev.topic:
+            dev.mode_intent = {"kind": "scene" if plan.optimistic["scene"] else "plain", "at": self._now()}
+            self._later(f"mode {dev.id}", MODE_QUERY_S, lambda: self._spawn(self._query(dev), "mode query"))
+        self.async_update_listeners()
+        if error:
+            raise HomeAssistantError(f"{dev.name}: {error}")
+
+    async def async_zone_frames(
+        self, dev: GoveeDevice, frames: list[bytes], updates: dict[str, dict[str, Any]], *, label: str
+    ) -> None:
+        """Send raw zone-control frames (the same transport-agnostic 20-byte frames) for a multi-zone
+        light. These have NO cloud-API equivalent, so they go over the LAN (ptReal) or Bluetooth only,
+        never the Platform API; if neither is reachable the command fails cleanly. `updates` maps each
+        affected dev.zones key to its new optimistic state (one zone normally; the whole-side entity
+        touches the "side" master and every "side<n>" segment at once), applied together and rolled back
+        together on failure (the device reports only aggregate state, so per-zone state is optimistic)."""
+        before = {k: dict(dev.zones.get(k, {})) for k in updates}
+        for key, state in updates.items():
+            dev.zones.setdefault(key, {}).update(state)
+        self.async_update_listeners()
+        _live, ip = self.route(dev)
+        mac = self.ble_usable(dev)
+        # By default the LAN is tried first (fast, no connect), falling back to Bluetooth. A device the
+        # user flagged "prefer Bluetooth" takes BLE first instead, matching how the normal command path
+        # routes it through _ble_mac (see command_route).
+        ble_first = bool(mac and self.ble and self.ble_prefers(dev))
+        over_lan = False
+        over_ble = False
+        if ble_first:
+            assert mac and self.ble  # ble_first implies both
+            over_ble = bool(await self.ble.command(mac, frames, read_back=False))
+        if not over_ble and ip and self.lan:
+            over_lan = bool(self.lan.command(ip, "ptReal", {"command": [base64.b64encode(f).decode() for f in frames]}))
+        if not (over_lan or over_ble) and mac and self.ble:
+            over_ble = bool(await self.ble.command(mac, frames, read_back=False))
+        if not (over_lan or over_ble):
+            for key, prev in before.items():  # roll back every optimistic change together
+                dev.zones[key] = prev
+            self.async_update_listeners()
+            how = "Bluetooth or the LAN" if self.ble_enabled else "the LAN"
+            raise HomeAssistantError(f"{dev.name}: couldn't send {label} control over {how}")
+        _LOGGER.debug("Govee: %s: %s over %s", dev.name, label, "LAN" if over_lan else "BLE")
+
+    async def _send_items(
+        self, dev: GoveeDevice, items: list[dict[str, Any]], *, live: bool, ip: str | None, was_on: bool
+    ) -> str | None:
+        """Send each plan item over the best transport available to it: a library scene or a live
+        ("iot") command prefers the LAN, then the live MQTT link, then the Platform API; an API-only
+        item goes to the API. Returns the reason an API send failed, or None. Shared by the normal
+        command path and the BLE fallback, so a BLE failure drops to LAN/IoT before spending API quota."""
+        error: str | None = None
+        for item in items:
             api = item.get("api") or {}
             is_scene = api.get("instance") == "lightScene"
             lib = scenes.library_scene(self._libs.get(dev.sku), api.get("value")) if is_scene and ip else None
@@ -577,18 +830,79 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
                     self._note_intent(dev, expect)
                     dev.pending = [e for e in dev.pending if not _overlap(e["expect"], expect)]
                 error = error or await self._send_api(dev, api)
-        if error:
-            for k, v in before.items():
-                if dev.state.get(k) == plan.optimistic[k]:
-                    dev.state[k] = v
-        elif dev.kind == KIND_FAN and self.platform and "onOff" in plan.optimistic and before.get("onOff") != plan.optimistic["onOff"]:
-            self._later(f"fan {dev.id}", FAN_REFRESH_S, lambda: self._spawn(self.async_refresh_device(dev), "fan read"))
-        if "scene" in plan.optimistic and dev.topic:
-            dev.mode_intent = {"kind": "scene" if plan.optimistic["scene"] else "plain", "at": self._now()}
-            self._later(f"mode {dev.id}", MODE_QUERY_S, lambda: self._spawn(self._query(dev), "mode query"))
-        self.async_update_listeners()
-        if error:
-            raise HomeAssistantError(f"{dev.name}: {error}")
+        return error
+
+    async def _send_ble(
+        self, dev: GoveeDevice, mac: str, plan: mapping.Plan, was_on: bool, *, live: bool, ip: str | None
+    ) -> tuple[str | None, bool, set[str]]:
+        """Send a whole plan over BLE in one connection. A library scene becomes BLE scene frames
+        (power-on first if the light was off), the rest go through the codec; items BLE can't do on
+        this model (RGBIC/DIY colour, fan modes, oscillation) go over the API instead, as does
+        everything if the BLE link fails. Reads state back. Returns (reason a fallback send failed or
+        None, whether BLE physically drove the device, the optimistic keys BLE applied — the keys of the
+        items it sent as frames, plus any a read-back confirmed — which must NOT be rolled back if a
+        separate fallback item fails)."""
+        if not self.ble:
+            return None, False, set()
+        ic = 1 if mapping.is_rgbic(dev.caps) else 0
+        frames: list[bytes] = []
+        fallback: list[dict[str, Any]] = []
+        driven_keys: set[str] = set()  # optimistic keys owned by the items that became BLE frames
+        powered_on = was_on
+        for item in plan.send:
+            api = item.get("api") or {}
+            if api.get("instance") == "lightScene":
+                lib = scenes.library_scene(self._libs.get(dev.sku), api.get("value"))
+                if lib is None:
+                    self._ensure_library(dev.sku)
+                sframes = ble_codec.scene_frames(dev.sku, lib) if lib else None
+                if sframes is not None:
+                    if not powered_on:
+                        frames.append(ble_codec.power(True))
+                        powered_on = True
+                    frames.extend(sframes)
+                    driven_keys.update(item.get("keys", ()))
+                    continue
+                fallback.append(item)  # DIY/unknown scene: let the API handle it
+                continue
+            try:
+                encoded = ble_codec.encode_command(item, dev.sku, ic, dev.caps)
+            except ble_codec.BleUnsupported:
+                if api:
+                    fallback.append(item)
+                continue
+            frames.extend(encoded)
+            driven_keys.update(item.get("keys", ()))
+            self._clear_overlapping_pending(dev, item)  # BLE-sent items clear stale LAN/MQTT pending too
+        # Fans (and any encrypted model without the …fe00 service) need the V1 handshake; without the
+        # hint their plaintext frames would be silently ignored yet reported as sent.
+        self._ble_readback[mac] = set()  # collect the keys this command's read-back (via _report) confirms
+        try:
+            sent = await self.ble.command(mac, frames, encrypted_hint=(dev.kind == KIND_FAN)) if frames else True
+        finally:
+            confirmed = self._ble_readback.pop(mac, set())
+        drove = bool(frames) and sent
+        if not sent:
+            # The whole BLE link failed: nothing was applied, so fall the entire plan back (not just the
+            # BLE-unsupported items) and keep no keys — they all revert to their pre-command values.
+            _LOGGER.debug("Govee: %s: BLE send failed; falling back to another transport", dev.name)
+            fallback = [item for item in plan.send if item.get("api")]
+            driven_keys = set()
+        elif frames:
+            _LOGGER.debug("Govee: %s: %d frame(s) over BLE", dev.name, len(frames))
+        # Fallback items (BLE-unsupported, or everything on a link failure) take the normal LAN -> IoT ->
+        # API routing, so a BLE miss drops to the LAN/live link when it's up instead of burning API quota.
+        error = await self._send_items(dev, fallback, live=live, ip=ip, was_on=was_on) if fallback else None
+        return error, drove, driven_keys | confirmed
+
+    def _clear_overlapping_pending(self, dev: GoveeDevice, item: dict[str, Any]) -> None:
+        """Note a sent live (iot-via) item's intent and drop any overlapping pending entry, so a stale
+        LAN/MQTT confirmation can't later revert it (matches the normal LAN/API send path)."""
+        if item.get("via") != "iot":
+            return
+        expect = mapping.expect_for(item["cmd"], item.get("data") or {})
+        self._note_intent(dev, expect)
+        dev.pending = [e for e in dev.pending if not _overlap(e["expect"], expect)]
 
     async def _query(self, dev: GoveeDevice) -> None:
         if self.iot and dev.topic:
@@ -1008,7 +1322,8 @@ class GoveeCoordinator(DataUpdateCoordinator[None]):
             "devices": {
                 dev.short_id: {
                     "sku": dev.sku, "kind": dev.kind, "caps": dev.caps, "state": dev.state, "online": dev.online,
-                    "transport": dev.transport, "route": self.command_route(dev), "scenes": len(dev.scenes),
+                    "transport": dev.transport, "route": self.command_route(dev), "transports": self._device_transports(dev),
+                    "scenes": len(dev.scenes),
                     "heard_s_ago": round(t - h) if (h := self._last_heard(dev)) else None,
                     "api_only": self.api_only(dev), "lan_paused": dev.lan_off is not None and t - dev.lan_off <= LAN_OFF_S,
                     "answers_status": self.answers_status(dev),

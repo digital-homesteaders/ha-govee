@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import patch
 
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
@@ -113,11 +114,25 @@ async def test_options(hass: HomeAssistant, fakes: None) -> None:
     entry, _ = await setup(hass)
     result = await hass.config_entries.options.async_init(entry.entry_id)
     assert result["step_id"] == "init"
-    result = await hass.config_entries.options.async_configure(result["flow_id"], {"api_key": "bad", "lan": False, "poll_minutes": "10"})
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {"api_key": "bad", "lan": False, "ble": False, "poll_minutes": "10"})
     assert result["errors"] == {"base": "invalid_api_key"}
-    result = await hass.config_entries.options.async_configure(result["flow_id"], {"api_key": "other", "lan": False, "poll_minutes": "10"})
+    with patch("custom_components.govee_connect.config_flow._bluetooth_available", return_value=True):
+        result = await hass.config_entries.options.async_configure(result["flow_id"], {"api_key": "other", "lan": False, "ble": True, "poll_minutes": "10"})
     assert result["type"] is FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
-    assert entry.options == {"api_key": "other", "lan": False, "poll_minutes": 10}
+    assert entry.options == {"api_key": "other", "lan": False, "ble": True, "poll_minutes": 10}
     coordinator = entry.runtime_data
     assert coordinator.lan is None and coordinator.update_interval.total_seconds() == 600
+
+
+async def test_options_ble_needs_a_bluetooth_adapter(hass: HomeAssistant, fakes: None) -> None:
+    # Bluetooth can't be enabled when Home Assistant has no connectable adapter/proxy: it would do nothing.
+    entry, _ = await setup(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    with patch("custom_components.govee_connect.config_flow._bluetooth_available", return_value=False):
+        result = await hass.config_entries.options.async_configure(result["flow_id"], {"lan": True, "ble": True, "poll_minutes": "10"})
+    assert result["errors"] == {"base": "no_bluetooth"}
+    # With Bluetooth available, the same input saves.
+    with patch("custom_components.govee_connect.config_flow._bluetooth_available", return_value=True):
+        result = await hass.config_entries.options.async_configure(result["flow_id"], {"lan": True, "ble": True, "poll_minutes": "10"})
+    assert result["type"] is FlowResultType.CREATE_ENTRY and entry.options["ble"] is True

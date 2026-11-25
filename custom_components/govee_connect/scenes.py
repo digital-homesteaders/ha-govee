@@ -84,14 +84,15 @@ def scene_frames(code: int, param_b64: str, rule: list[str] | None = DEFAULT_SCE
         strip = rule[0] or ""
         if strip and hexdata.startswith(strip):
             hexdata = hexdata[len(strip) :]
-        frames.extend(_data_frames(list(bytes.fromhex(rule[1] or "")) + list(bytes.fromhex(hexdata))))
+        frames.extend(data_frames(list(bytes.fromhex(rule[1] or "")) + list(bytes.fromhex(hexdata))))
     tail = list(bytes.fromhex(rule[2] or "")) if rule else []
     frames.append(_finish([0x33, 0x05, 0x04, code & 0xFF, (code >> 8) & 0xFF, *tail]))
     return frames
 
 
-def _data_frames(payload: list[int]) -> list[str]:
-    """The numbered a3 lines carrying a scene's data (the header line holds the line count)."""
+def data_frames(payload: list[int]) -> list[str]:
+    """The numbered a3 lines carrying arbitrary command data (the header line holds the line count).
+    Used for scene parameters and for the H60B0 ripple colour palette (`ble_codec.ripple_palette`)."""
     data = [0xA3, 0x00, 0x01, 0x00]
     lines = 0
     last_marker = 1

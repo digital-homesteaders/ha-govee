@@ -6,3 +6,15 @@ __pycache__/
 
 # Dev notes, kept local
 CLAUDE.md
+
+# Local throwaway tooling (BLE probe, captures, etc.)
+.tools/
+
+# Govee app APKM downloaded for reverse engineering
+*.apkm
+
+# HACS build output
+custom_components/govee_connect.tar.gz
+
+# BLE reverse-engineering notes (research, kept local)
+docs/ble-design.md

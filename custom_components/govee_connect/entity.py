@@ -47,8 +47,14 @@ class GoveeEntity(CoordinatorEntity[GoveeCoordinator]):
 
     @property
     def available(self) -> bool:
-        # No verdict (None) counts as online: some devices never say.
-        return super().available and self.device.id in self.coordinator.devices and self.device.online is not False
+        # No verdict (None) counts as online: some devices never say. A device the network calls offline
+        # (Wi-Fi/cloud down) is still controllable while it's in Bluetooth range, so BLE reachability
+        # keeps the entity available — otherwise the greyed control would block the very BLE command that
+        # still works.
+        dev = self.device
+        if dev.id not in self.coordinator.devices or not super().available:
+            return False
+        return dev.online is not False or self.coordinator.ble_usable(dev) is not None
 
 
 @callback

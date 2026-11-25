@@ -9,7 +9,14 @@ both MIT licensed:
 - govee2mqtt, Copyright (c) 2024-Present Wez Furlong:
   https://github.com/wez/govee2mqtt
 
-Both are distributed under this permission notice:
+The BLE encrypted-session scheme (the public app key, the AES-128-ECB + RC4
+frame crypto and the two-stage 0xE7 handshake) in
+custom_components/govee_connect/ble_codec.py is ported from:
+
+- govee_ble_client, Copyright (c) Jared Stockley (@jnstockley):
+  https://github.com/jnstockley/govee_ble_client
+
+All three are distributed under this permission notice:
 
   Permission is hereby granted, free of charge, to any person obtaining a copy
   of this software and associated documentation files (the "Software"), to deal

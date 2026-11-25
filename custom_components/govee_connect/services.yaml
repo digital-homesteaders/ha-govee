@@ -28,3 +28,42 @@ set_scene:
       required: true
       selector:
         text:
+set_ripple_colors:
+  target:
+    entity:
+      integration: govee_connect
+      domain: light
+  fields:
+    colors:
+      required: true
+      example: '["FF0000", "0000FF"]'
+      selector:
+        text:
+          multiple: true
+set_segment:
+  target:
+    entity:
+      integration: govee_connect
+      domain: light
+  fields:
+    segments:
+      required: true
+      example: '[1, 2, 3]'
+      selector:
+        number:
+          min: 1
+          max: 100
+          mode: box
+          multiple: true
+    rgb_color:
+      example: '[255, 0, 0]'
+      selector:
+        color_rgb:
+    brightness:
+      example: 50
+      selector:
+        number:
+          min: 0
+          max: 100
+          unit_of_measurement: '%'
+          mode: slider

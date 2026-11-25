@@ -47,6 +47,9 @@ def test_capability_summary() -> None:
     assert "oscillationToggle" in f["instances"]
     light = caps_for("H6052")
     assert light["ct"] == [2000, 9000] and light["brightness"] == [1, 100] and "segmentedColorRgb" in light["instances"]
+    # Segment range follows govee2mqtt: size gives the count (15 labels 1..15), elementRange.min gives the
+    # first actual index, elementRange.max is ignored (Govee's payloads report a bogus value for it).
+    assert light["segments"] == [0, 15] and light["segmentBrightness"] == [0, 100]
 
 
 def test_light_view_rgb_and_ct() -> None:
@@ -80,7 +83,7 @@ def test_fan_view() -> None:
 
 def test_plan_power() -> None:
     p = mapping.plan_power(True)
-    assert p.send == [{"via": "iot", "cmd": "turn", "data": {"val": 1}, "api": {"type": "devices.capabilities.on_off", "instance": "powerSwitch", "value": 1}}]
+    assert p.send == [{"via": "iot", "cmd": "turn", "data": {"val": 1}, "api": {"type": "devices.capabilities.on_off", "instance": "powerSwitch", "value": 1}, "keys": ["onOff"]}]
     assert p.optimistic == {"onOff": 1}
     assert mapping.plan_power(False).send[0]["data"] == {"val": 0}
     assert mapping.plan_light_on({}, {}).send[0]["cmd"] == "turn"
@@ -114,7 +117,7 @@ def test_plan_colour_temperature() -> None:
 
 def test_plan_scene() -> None:
     p = mapping.plan_light_on({"onOff": 0}, {}, scene=["Sunrise", "scene", {"paramId": 1681, "id": 1606}])
-    assert p.send == [{"via": "api", "api": {"type": "devices.capabilities.dynamic_scene", "instance": "lightScene", "value": {"paramId": 1681, "id": 1606}}}]
+    assert p.send == [{"via": "api", "api": {"type": "devices.capabilities.dynamic_scene", "instance": "lightScene", "value": {"paramId": 1681, "id": 1606}}, "keys": ["effect", "scene", "onOff"]}]
     assert p.optimistic == {"effect": "Sunrise", "scene": True, "onOff": 1}
     assert mapping.plan_light_on({}, {}, scene=["DIY: Mine", "diy", 8455]).send[0]["api"]["instance"] == "diyScene"
 
@@ -171,7 +174,7 @@ def test_scene_library_lookups() -> None:
 def test_plan_fan_speeds_and_modes() -> None:
     caps = caps_for("H7111")
     assert mapping.plan_fan_percentage(caps, 100).send == [
-        {"via": "api", "api": {"type": "devices.capabilities.work_mode", "instance": "workMode", "value": {"workMode": 1, "modeValue": 8}}}
+        {"via": "api", "api": {"type": "devices.capabilities.work_mode", "instance": "workMode", "value": {"workMode": 1, "modeValue": 8}}, "keys": ["onOff", "workMode", "modeValue", "lastSpeed"]}
     ]
     assert mapping.plan_fan_percentage(caps, 1).send[0]["api"]["value"]["modeValue"] == 1
     assert mapping.plan_fan_percentage(caps, 50).send[0]["api"]["value"]["modeValue"] == 4
@@ -197,6 +200,42 @@ def test_fan_modes() -> None:
     with pytest.raises(ValueError, match="this fan has no mode 'Turbo'; it has Fixed speed, Custom, Auto, Sleep, Nature"):
         mapping.plan_fan_mode({}, no_turbo, "Turbo")
     assert mapping.plan_fan_percentage(caps, 75).optimistic["lastSpeed"] == 6
+
+
+def test_plan_segment() -> None:
+    caps = caps_for("H6052")
+    # Single segment, colour: label 1 maps to actual index 0 (elementRange.min), RGB packed to 24-bit int.
+    plan = mapping.plan_segment(caps, [1], rgb={"r": 255, "g": 0, "b": 0})
+    assert plan.send == [
+        {"via": "api", "api": {"type": "devices.capabilities.segment_color_setting", "instance": "segmentedColorRgb", "value": {"segment": [0], "rgb": 0xFF0000}}, "keys": []}
+    ]
+    assert plan.optimistic == {}
+    # Several labels, dedup and sorted, translated to device indices.
+    plan = mapping.plan_segment(caps, [3, 1, 3, 15], rgb={"r": 0, "g": 128, "b": 255})
+    assert plan.send[0]["api"]["value"] == {"segment": [0, 2, 14], "rgb": 0x0080FF}
+    # Brightness instead of colour.
+    plan = mapping.plan_segment(caps, [5], brightness=50)
+    assert plan.send == [
+        {"via": "api", "api": {"type": "devices.capabilities.segment_color_setting", "instance": "segmentedBrightness", "value": {"segment": [4], "brightness": 50}}, "keys": []}
+    ]
+    # Both together: brightness first, then colour (matches how the Govee app stacks them).
+    plan = mapping.plan_segment(caps, [2], rgb={"r": 1, "g": 2, "b": 3}, brightness=75)
+    assert [i["api"]["instance"] for i in plan.send] == ["segmentedBrightness", "segmentedColorRgb"]
+    # Brightness clamped to the API range.
+    assert mapping.plan_segment(caps, [1], brightness=150).send[0]["api"]["value"]["brightness"] == 100
+    # Out-of-range label is the user's mistake.
+    with pytest.raises(ValueError, match="segment must be between 1 and 15"):
+        mapping.plan_segment(caps, [16], rgb={"r": 1, "g": 1, "b": 1})
+    with pytest.raises(ValueError, match="segment must be between 1 and 15"):
+        mapping.plan_segment(caps, [0], rgb={"r": 1, "g": 1, "b": 1})
+    with pytest.raises(ValueError, match="segments is empty"):
+        mapping.plan_segment(caps, [], rgb={"r": 1, "g": 1, "b": 1})
+    with pytest.raises(ValueError, match="pass exactly one"):
+        mapping.plan_segment(caps, [1])
+    # Neither rgb nor brightness given is the user's mistake; both together is allowed (see above).
+    # A device without segmented caps raises cleanly (non-segmented models).
+    with pytest.raises(ValueError, match="no segmented colour capability"):
+        mapping.plan_segment({}, [1], rgb={"r": 1, "g": 1, "b": 1})
 
 
 def test_fan_without_api_capabilities() -> None:
